@@ -1,0 +1,18 @@
+# Build output
+build/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+*.user
+.vs/
+.vscode/
+.idea/
+
+# Tag databases are user data, never commit them
+*.db
+*.db-journal
+.tagnav/
+
+# Release staging
+dist/
+*.zip

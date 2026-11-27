@@ -1,0 +1,100 @@
+#pragma once
+
+#include "Library.h"
+#include "Types.h"
+
+#include <QHash>
+#include <QObject>
+#include <QTimer>
+
+namespace tagnav {
+
+// Owns all libraries of this computer, routes edits to the right one and merges
+// query results and tag lists from every Online library.
+//
+// Libraries are never joined inside SQLite (no ATTACH): each is queried on its
+// own thread and the lists are merged here, so a USB disk disappearing can only
+// ever remove its own rows.
+class LibraryManager : public QObject {
+    Q_OBJECT
+public:
+    explicit LibraryManager(QObject* parent = nullptr);
+
+    // Reads the library list from the per-computer settings (creating the default
+    // "Local disk" library on first run) and starts connecting.
+    void load();
+
+    QList<Library*> libraries() const { return m_libs; }
+    Library* localLibrary() const { return m_local; }
+    Library* findById(const QString& id) const;
+
+    // Adds an existing library file (create=false, validated first) or creates a
+    // new one (create=true). Returns nullptr and sets err on failure.
+    Library* addLibrary(const QString& dbPath, const QString& name, bool create, QString* err);
+    // Creates "<driveRoot>/.tagnav/tags.db" so tags travel with that drive.
+    Library* createDriveLibrary(const QString& driveRoot, QString* err);
+    void removeLibrary(Library* lib);  // forgets it; never deletes the database file
+
+    // Which library stores tags for this file: a drive library whose root contains
+    // the path, otherwise the local library.
+    Library* libraryForPath(const QString& absPath) const;
+
+    // Detection. `tick` runs every few seconds as a safety net; `driveEvent`
+    // runs on a Windows device-change notification and also tries to find a
+    // known USB disk that came back under a different drive letter.
+    void tick();
+    void driveEvent();
+
+    // View
+    void setQuery(const QueryParams& params);
+    void reload();
+    QStringList knownTags() const;
+
+    // Edits (asynchronous). tagFiles returns false and sets err if a target
+    // library is not available.
+    bool tagFiles(const QStringList& absPaths, const QStringList& tags, QString* err);
+    void untag(const QList<FileRecord>& rows, const QStringList& tags);
+    void removeFiles(const QList<FileRecord>& rows);
+
+    void checkAll();
+    void relinkAll(const QStringList& dirs);
+    void exportAll(const QString& dir);
+    void importInto(Library* lib, const QString& file);
+
+    void saveSettings();
+
+signals:
+    void librariesChanged();
+    void resultsChanged(const QList<tagnav::FileRecord>& rows);
+    void tagsChanged(const QList<tagnav::TagInfo>& tags);
+    void message(const QString& text);
+
+private slots:
+    void onStateChanged();
+    void onQueryFinished(tagnav::Library* lib, quint64 token, QList<tagnav::FileRecord> rows);
+    void onTagsLoaded(tagnav::Library* lib, QList<tagnav::TagInfo> tags);
+    void onDataChanged(tagnav::Library* lib);
+
+private:
+    Library* createLibrary(const QString& id, const QString& name, const QString& path, bool enabled);
+    void refreshStates(bool relocate);
+    void tryRelocate(Library* lib);
+    void emitResults();
+    void emitTags();
+    void writeBackups();
+    bool usable(const Library* lib) const;
+    static QString safeFileName(const QString& s);
+
+    QList<Library*> m_libs;
+    Library* m_local = nullptr;
+
+    quint64 m_token = 0;
+    QueryParams m_params;
+    QHash<QString, QList<FileRecord>> m_results;  // library id -> rows of current query
+    QHash<QString, QList<TagInfo>> m_tags;        // library id -> tags
+    QTimer m_reloadTimer;
+    QTimer m_backupTimer;
+    QString m_backupDir;
+};
+
+}  // namespace tagnav

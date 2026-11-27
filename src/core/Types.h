@@ -1,0 +1,41 @@
+#pragma once
+
+#include <QList>
+#include <QMetaType>
+#include <QString>
+#include <QStringList>
+
+namespace tagnav {
+
+// One tagged file as shown in the result list.
+struct FileRecord {
+    qint64 id = 0;           // row id inside its library database
+    QString libraryId;       // which library it came from
+    QString libraryName;
+    QString relPath;         // path as stored in the database
+    QString absPath;         // resolved on this computer (drive letter included)
+    QString name;
+    qint64 size = 0;
+    qint64 mtime = 0;        // seconds since epoch
+    bool missing = false;    // file was not found at last check
+    QStringList tags;
+};
+
+struct TagInfo {
+    QString name;
+    int count = 0;
+};
+
+enum class MatchMode { All, Any };
+
+struct QueryParams {
+    QStringList tags;
+    MatchMode mode = MatchMode::All;
+    QString nameFilter;
+};
+
+}  // namespace tagnav
+
+Q_DECLARE_METATYPE(tagnav::FileRecord)
+Q_DECLARE_METATYPE(tagnav::TagInfo)
+Q_DECLARE_METATYPE(tagnav::QueryParams)

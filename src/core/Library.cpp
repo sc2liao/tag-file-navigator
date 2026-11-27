@@ -1,0 +1,375 @@
+#include "Library.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QSaveFile>
+
+namespace tagnav {
+
+// ---------------------------------------------------------------------------
+// LibraryWorker (runs on the library's thread)
+// ---------------------------------------------------------------------------
+
+LibraryWorker::LibraryWorker(const QString& connectionName, const QString& libraryId,
+                             const QString& dbPath)
+    : m_db(connectionName), m_libId(libraryId), m_path(dbPath) {}
+
+LibraryWorker::~LibraryWorker() {
+    m_db.close();
+}
+
+void LibraryWorker::setPath(const QString& path) {
+    m_path = path;
+}
+
+void LibraryWorker::open(bool create) {
+    QString err;
+    const bool ok = m_db.open(m_path, create, &err);
+    emit opened(ok, err);
+}
+
+void LibraryWorker::closeDb() {
+    m_db.close();
+}
+
+bool LibraryWorker::guard() {
+    // Cheap safety net: if the drive vanished without any error having been
+    // seen yet, notice it here before touching the database.
+    if (!m_db.isOpen() || !QFileInfo::exists(m_db.path())) {
+        m_db.close();
+        emit ioFailed(QStringLiteral("Library is not reachable"));
+        return false;
+    }
+    return true;
+}
+
+void LibraryWorker::fail(const QString& err) {
+    if (m_db.ioError()) {
+        m_db.close();
+        emit ioFailed(err);
+    } else {
+        emit info(err);
+    }
+}
+
+void LibraryWorker::query(quint64 token, QueryParams params) {
+    if (!guard())
+        return;
+    QString err;
+    QList<FileRecord> rows = m_db.query(params, &err);
+    if (!err.isEmpty()) {
+        fail(err);
+        return;
+    }
+    for (FileRecord& r : rows)
+        r.libraryId = m_libId;
+    emit queryDone(token, rows);
+}
+
+void LibraryWorker::loadTags() {
+    if (!guard())
+        return;
+    QString err;
+    const QList<TagInfo> tags = m_db.allTags(&err);
+    if (!err.isEmpty()) {
+        fail(err);
+        return;
+    }
+    emit tagsDone(tags);
+}
+
+void LibraryWorker::tagFiles(QStringList paths, QStringList tags) {
+    if (!guard()) {
+        emit info(QStringLiteral("Could not save tags: library is offline."));
+        return;
+    }
+    QString err;
+    if (!m_db.addTags(paths, tags, &err)) {
+        fail(err);
+        return;
+    }
+    emit changed();
+}
+
+void LibraryWorker::untag(QList<qint64> ids, QStringList tags) {
+    if (!guard())
+        return;
+    QString err;
+    if (!m_db.removeTags(ids, tags, &err)) {
+        fail(err);
+        return;
+    }
+    emit changed();
+}
+
+void LibraryWorker::removeFiles(QList<qint64> ids) {
+    if (!guard())
+        return;
+    QString err;
+    if (!m_db.removeFiles(ids, &err)) {
+        fail(err);
+        return;
+    }
+    emit changed();
+}
+
+void LibraryWorker::checkFiles() {
+    if (!guard())
+        return;
+    QString err;
+    const int missing = m_db.checkFiles(&err);
+    if (missing < 0) {
+        fail(err);
+        return;
+    }
+    emit info(QStringLiteral("%1 file(s) missing").arg(missing));
+    emit changed();
+}
+
+void LibraryWorker::relinkMissing(QStringList dirs) {
+    if (!guard())
+        return;
+    QString err;
+    const int n = m_db.relinkMissing(dirs, &err);
+    if (n < 0) {
+        fail(err);
+        return;
+    }
+    emit info(QStringLiteral("Re-linked %1 file(s)").arg(n));
+    if (n > 0)
+        emit changed();
+}
+
+void LibraryWorker::exportTo(QString file, QString displayName, bool silent) {
+    if (!guard())
+        return;
+    QString err;
+    const QJsonObject doc = m_db.exportJson(displayName, &err);
+    if (!err.isEmpty()) {
+        fail(err);
+        return;
+    }
+    QDir().mkpath(QFileInfo(file).absolutePath());
+    QSaveFile out(file);
+    if (!out.open(QIODevice::WriteOnly)) {
+        emit info(QStringLiteral("Cannot write %1: %2").arg(file, out.errorString()));
+        return;
+    }
+    out.write(QJsonDocument(doc).toJson(QJsonDocument::Indented));
+    if (!out.commit()) {
+        emit info(QStringLiteral("Cannot write %1: %2").arg(file, out.errorString()));
+        return;
+    }
+    if (!silent)
+        emit info(QStringLiteral("Exported %1").arg(QDir::toNativeSeparators(file)));
+}
+
+void LibraryWorker::importFrom(QString file) {
+    if (!guard())
+        return;
+    QFile in(file);
+    if (!in.open(QIODevice::ReadOnly)) {
+        emit info(QStringLiteral("Cannot read %1: %2").arg(file, in.errorString()));
+        return;
+    }
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(in.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        emit info(QStringLiteral("Not a valid JSON file: %1").arg(pe.errorString()));
+        return;
+    }
+    QString err;
+    const int n = m_db.importJson(doc.object(), &err);
+    if (n < 0) {
+        fail(err);
+        return;
+    }
+    emit info(QStringLiteral("Imported tags for %1 file(s)").arg(n));
+    emit changed();
+}
+
+// ---------------------------------------------------------------------------
+// Library (UI thread)
+// ---------------------------------------------------------------------------
+
+Library::Library(const QString& id, const QString& name, const QString& dbPath, bool enabled,
+                 QObject* parent)
+    : QObject(parent),
+      m_id(id),
+      m_name(name),
+      m_dbPath(QDir::cleanPath(dbPath)),
+      m_enabled(enabled),
+      m_state(enabled ? State::Offline : State::Disabled) {
+    m_worker = new LibraryWorker(QStringLiteral("tagnav_") + m_id, m_id, m_dbPath);
+    m_worker->moveToThread(&m_thread);
+    connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_worker, &LibraryWorker::opened, this, &Library::onOpened);
+    connect(m_worker, &LibraryWorker::ioFailed, this, &Library::onIoFailed);
+    connect(m_worker, &LibraryWorker::info, this, [this](const QString& text) {
+        emit message(QStringLiteral("%1: %2").arg(m_name, text));
+    });
+    connect(m_worker, &LibraryWorker::changed, this, [this] { emit dataChanged(this); });
+    connect(m_worker, &LibraryWorker::queryDone, this,
+            [this](quint64 token, QList<FileRecord> rows) {
+                for (FileRecord& r : rows)
+                    r.libraryName = m_name;
+                emit queryFinished(this, token, rows);
+            });
+    connect(m_worker, &LibraryWorker::tagsDone, this,
+            [this](QList<TagInfo> tags) { emit tagsLoaded(this, tags); });
+    m_thread.start();
+}
+
+Library::~Library() {
+    if (m_thread.isRunning()) {
+        LibraryWorker* w = m_worker;
+        QMetaObject::invokeMethod(
+            w,
+            [w] {
+                w->closeDb();  // the connection must be closed on its own thread
+                QThread::currentThread()->quit();
+            },
+            Qt::QueuedConnection);
+        if (!m_thread.wait(3000)) {  // hung drive: do not freeze the application on exit
+            m_thread.terminate();
+            m_thread.wait();
+        }
+    }
+}
+
+QString Library::root() const {
+    return LibraryDb::rootForDbPath(m_dbPath);
+}
+
+QString Library::stateName(State s) {
+    switch (s) {
+    case State::Online:
+        return QStringLiteral("Online");
+    case State::Offline:
+        return QStringLiteral("Offline");
+    case State::Disabled:
+        return QStringLiteral("Disabled");
+    }
+    return QString();
+}
+
+void Library::setState(State s) {
+    if (m_state == s)
+        return;
+    m_state = s;
+    emit stateChanged();
+}
+
+void Library::setDbPath(const QString& path) {
+    m_dbPath = QDir::cleanPath(path);
+    m_broken = false;
+    post([w = m_worker, p = m_dbPath] { w->setPath(p); });
+}
+
+void Library::setEnabled(bool enabled) {
+    if (m_enabled == enabled)
+        return;
+    m_enabled = enabled;
+    if (!enabled) {
+        post([w = m_worker] { w->closeDb(); });
+        setState(State::Disabled);
+    } else {
+        setState(State::Offline);
+        connectDb(true);
+    }
+}
+
+void Library::createDb() {
+    if (!m_enabled || m_opening)
+        return;
+    m_opening = true;
+    post([w = m_worker] { w->open(true); });
+}
+
+void Library::connectDb(bool force) {
+    if (!m_enabled || m_state == State::Online || m_opening)
+        return;
+    if (m_broken && !force)
+        return;
+    m_opening = true;
+    m_broken = false;
+    post([w = m_worker] { w->open(false); });
+}
+
+void Library::goOffline() {
+    if (m_state != State::Online)
+        return;
+    post([w = m_worker] { w->closeDb(); });
+    setState(State::Offline);
+    emit message(QStringLiteral("%1 disconnected").arg(m_name));
+}
+
+void Library::onOpened(bool ok, QString error) {
+    m_opening = false;
+    if (!m_enabled) {
+        post([w = m_worker] { w->closeDb(); });
+        return;
+    }
+    if (ok) {
+        m_lastError.clear();
+        m_broken = false;
+        setState(State::Online);
+        emit message(QStringLiteral("%1 connected").arg(m_name));
+    } else {
+        m_lastError = error;
+        // A missing file is normal (drive not plugged in). A file that exists
+        // but cannot be opened will not get better by retrying every few seconds.
+        m_broken = QFileInfo::exists(m_dbPath);
+        setState(State::Offline);
+        if (m_broken)
+            emit message(QStringLiteral("%1: %2").arg(m_name, error));
+    }
+}
+
+void Library::onIoFailed(QString text) {
+    if (m_state != State::Online)
+        return;
+    m_lastError = text;
+    setState(State::Offline);
+    emit message(QStringLiteral("%1 disconnected").arg(m_name));
+}
+
+void Library::query(quint64 token, const QueryParams& params) {
+    post([w = m_worker, token, params] { w->query(token, params); });
+}
+
+void Library::loadTags() {
+    post([w = m_worker] { w->loadTags(); });
+}
+
+void Library::tagFiles(const QStringList& absPaths, const QStringList& tags) {
+    post([w = m_worker, absPaths, tags] { w->tagFiles(absPaths, tags); });
+}
+
+void Library::untag(const QList<qint64>& ids, const QStringList& tags) {
+    post([w = m_worker, ids, tags] { w->untag(ids, tags); });
+}
+
+void Library::removeFiles(const QList<qint64>& ids) {
+    post([w = m_worker, ids] { w->removeFiles(ids); });
+}
+
+void Library::checkFiles() {
+    post([w = m_worker] { w->checkFiles(); });
+}
+
+void Library::relinkMissing(const QStringList& dirs) {
+    post([w = m_worker, dirs] { w->relinkMissing(dirs); });
+}
+
+void Library::exportJson(const QString& file, bool silent) {
+    post([w = m_worker, file, name = m_name, silent] { w->exportTo(file, name, silent); });
+}
+
+void Library::importJson(const QString& file) {
+    post([w = m_worker, file] { w->importFrom(file); });
+}
+
+}  // namespace tagnav

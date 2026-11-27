@@ -1,0 +1,100 @@
+#include "FileTableModel.h"
+
+#include <QBrush>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QLocale>
+
+namespace tagnav {
+
+FileTableModel::FileTableModel(QObject* parent) : QAbstractTableModel(parent) {}
+
+void FileTableModel::setRows(const QList<FileRecord>& rows) {
+    beginResetModel();
+    m_rows = rows;
+    endResetModel();
+}
+
+int FileTableModel::rowCount(const QModelIndex& parent) const {
+    return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
+}
+
+int FileTableModel::columnCount(const QModelIndex& parent) const {
+    return parent.isValid() ? 0 : ColumnCount;
+}
+
+QVariant FileTableModel::data(const QModelIndex& index, int role) const {
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size())
+        return {};
+    const FileRecord& r = m_rows.at(index.row());
+    const QString folder = QDir::toNativeSeparators(QFileInfo(r.absPath).path());
+
+    switch (role) {
+    case Qt::DisplayRole:
+        switch (index.column()) {
+        case Name:
+            return r.missing ? tr("%1  (missing)").arg(r.name) : r.name;
+        case Tags:
+            return r.tags.join(QStringLiteral(", "));
+        case Folder:
+            return folder;
+        case Size:
+            return QLocale().formattedDataSize(r.size);
+        case Modified:
+            return QDateTime::fromSecsSinceEpoch(r.mtime).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+        case LibraryName:
+            return r.libraryName;
+        }
+        break;
+    case Qt::UserRole:  // sort key
+        switch (index.column()) {
+        case Name:
+            return r.name.toLower();
+        case Tags:
+            return r.tags.join(QLatin1Char(',')).toLower();
+        case Folder:
+            return folder.toLower();
+        case Size:
+            return r.size;
+        case Modified:
+            return r.mtime;
+        case LibraryName:
+            return r.libraryName.toLower();
+        }
+        break;
+    case Qt::ForegroundRole:
+        if (r.missing)
+            return QBrush(Qt::gray);
+        break;
+    case Qt::ToolTipRole:
+        return QDir::toNativeSeparators(r.absPath);
+    case Qt::TextAlignmentRole:
+        if (index.column() == Size)
+            return QVariant::fromValue(Qt::AlignRight | Qt::AlignVCenter);
+        break;
+    }
+    return {};
+}
+
+QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, int role) const {
+    if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
+        return {};
+    switch (section) {
+    case Name:
+        return tr("Name");
+    case Tags:
+        return tr("Tags");
+    case Folder:
+        return tr("Folder");
+    case Size:
+        return tr("Size");
+    case Modified:
+        return tr("Modified");
+    case LibraryName:
+        return tr("Library");
+    }
+    return {};
+}
+
+}  // namespace tagnav
