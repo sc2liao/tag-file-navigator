@@ -20,6 +20,9 @@ QSettings makeSettings() {
                      QStringLiteral("TagNavigator"));
 }
 
+// Tokens with this bit set belong to the unfiltered "all tagged files" query.
+constexpr quint64 kAllBit = Q_UINT64_C(1) << 63;
+
 bool pathUnder(const QString& path, const QString& dir) {
     if (!path.startsWith(dir, Qt::CaseInsensitive))
         return false;
@@ -161,10 +164,12 @@ void LibraryManager::removeLibrary(Library* lib) {
     m_libs.removeAll(lib);
     m_results.remove(lib->id());
     m_tags.remove(lib->id());
+    m_allResults.remove(lib->id());
     lib->deleteLater();
     saveSettings();
     emitResults();
     emitTags();
+    emitAll();
     emit librariesChanged();
 }
 
@@ -266,6 +271,7 @@ void LibraryManager::setQuery(const QueryParams& params) {
 
 void LibraryManager::reload() {
     setQuery(m_params);
+    queryAll();
     for (Library* lib : std::as_const(m_libs))
         if (lib->state() == Library::State::Online)
             lib->loadTags();
@@ -280,17 +286,27 @@ void LibraryManager::onStateChanged() {
         }
         lib->loadTags();
         lib->query(m_token, m_params);
+        queryAll();
     } else if (lib) {
         // Offline or disabled: its files must disappear from the display at once.
         m_results.remove(lib->id());
         m_tags.remove(lib->id());
+        m_allResults.remove(lib->id());
         emitResults();
         emitTags();
+        emitAll();
     }
     emit librariesChanged();
 }
 
 void LibraryManager::onQueryFinished(Library* lib, quint64 token, QList<FileRecord> rows) {
+    if (token & kAllBit) {
+        if (token != m_allToken || lib->state() != Library::State::Online)
+            return;
+        m_allResults.insert(lib->id(), rows);
+        emitAll();
+        return;
+    }
     if (token != m_token || lib->state() != Library::State::Online)
         return;  // stale answer or the library went away meanwhile
     m_results.insert(lib->id(), rows);
@@ -307,6 +323,29 @@ void LibraryManager::onTagsLoaded(Library* lib, QList<TagInfo> tags) {
 void LibraryManager::onDataChanged(Library*) {
     m_reloadTimer.start();
     m_backupTimer.start();
+}
+
+void LibraryManager::queryAll() {
+    m_allToken = (++m_allCounter) | kAllBit;
+    bool any = false;
+    for (Library* lib : std::as_const(m_libs)) {
+        if (lib->state() != Library::State::Online)
+            continue;
+        any = true;
+        lib->query(m_allToken, QueryParams());
+    }
+    if (!any)
+        emitAll();
+}
+
+void LibraryManager::emitAll() {
+    QList<FileRecord> all;
+    for (Library* lib : std::as_const(m_libs)) {
+        if (lib->state() != Library::State::Online)
+            continue;
+        all += m_allResults.value(lib->id());
+    }
+    emit allFilesChanged(all);
 }
 
 void LibraryManager::emitResults() {

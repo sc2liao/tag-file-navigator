@@ -42,6 +42,8 @@ qt_add_executable(TagNavigator WIN32
     src/ui/MainWindow.cpp
     src/ui/FileTableModel.h
     src/ui/FileTableModel.cpp
+    src/ui/FolderModel.h
+    src/ui/FolderModel.cpp
     src/ui/PreviewPane.h
     src/ui/PreviewPane.cpp
     src/ui/TagPickDialog.h

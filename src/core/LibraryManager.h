@@ -67,6 +67,8 @@ signals:
     void librariesChanged();
     void resultsChanged(const QList<tagnav::FileRecord>& rows);
     void tagsChanged(const QList<tagnav::TagInfo>& tags);
+    // Every tagged file of every online library, unfiltered (for the folder browser).
+    void allFilesChanged(const QList<tagnav::FileRecord>& rows);
     void message(const QString& text);
 
 private slots:
@@ -81,6 +83,8 @@ private:
     void tryRelocate(Library* lib);
     void emitResults();
     void emitTags();
+    void queryAll();
+    void emitAll();
     void writeBackups();
     bool usable(const Library* lib) const;
     static QString safeFileName(const QString& s);
@@ -92,6 +96,9 @@ private:
     QueryParams m_params;
     QHash<QString, QList<FileRecord>> m_results;  // library id -> rows of current query
     QHash<QString, QList<TagInfo>> m_tags;        // library id -> tags
+    quint64 m_allCounter = 0;
+    quint64 m_allToken = 0;
+    QHash<QString, QList<FileRecord>> m_allResults;  // library id -> all tagged files
     QTimer m_reloadTimer;
     QTimer m_backupTimer;
     QString m_backupDir;

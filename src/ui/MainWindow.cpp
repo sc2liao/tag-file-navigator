@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "FileTableModel.h"
+#include "FolderModel.h"
 #include "LibraryDialog.h"
 #include "PreviewPane.h"
 #include "TagPickDialog.h"
@@ -20,6 +21,7 @@
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
@@ -31,9 +33,11 @@
 #include <QMimeData>
 #include <QPushButton>
 #include <QSet>
+#include <QSettings>
 #include <QSortFilterProxyModel>
 #include <QStatusBar>
 #include <QTableView>
+#include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -51,6 +55,7 @@ MainWindow::MainWindow(LibraryManager* manager, QWidget* parent)
 
     connect(m_manager, &LibraryManager::resultsChanged, this, &MainWindow::onResults);
     connect(m_manager, &LibraryManager::tagsChanged, this, &MainWindow::onTags);
+    connect(m_manager, &LibraryManager::allFilesChanged, this, &MainWindow::onAllFiles);
     connect(m_manager, &LibraryManager::message, this, &MainWindow::onMessage);
     connect(m_manager, &LibraryManager::librariesChanged, this, &MainWindow::updateStatus);
     updateStatus();
@@ -96,7 +101,11 @@ void MainWindow::buildUi() {
     m_view->setColumnWidth(FileTableModel::Size, 80);
     m_view->setColumnWidth(FileTableModel::Modified, 130);
     v->addWidget(m_view, 1);
-    setCentralWidget(central);
+
+    m_tabs = new QTabWidget(this);
+    m_tabs->addTab(buildBrowseTab(), tr("Browse folder"));
+    m_tabs->addTab(central, tr("Tagged files"));
+    setCentralWidget(m_tabs);
 
     connect(m_view, &QTableView::customContextMenuRequested, this, &MainWindow::showContextMenu);
     connect(m_view, &QTableView::doubleClicked, this, [this](const QModelIndex&) { openCurrent(); });
@@ -145,6 +154,14 @@ void MainWindow::buildUi() {
     // --- status bar ---------------------------------------------------------
     m_libStatus = new QLabel(this);
     statusBar()->addPermanentWidget(m_libStatus);
+
+    connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onSelectionChanged);
+    const QSettings s(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
+                      QStringLiteral("TagNavigator"));
+    QString start = s.value(QStringLiteral("browse/lastDir")).toString();
+    if (start.isEmpty() || !QFileInfo(start).isDir())
+        start = QDir::homePath();
+    navigateTo(start);
 }
 
 void MainWindow::buildMenus() {
@@ -183,7 +200,7 @@ void MainWindow::buildMenus() {
 void MainWindow::onResults(const QList<FileRecord>& rows) {
     // Keep the current selection by (library, id) across the refresh.
     QSet<QString> selected;
-    for (const FileRecord& r : selectedRecords())
+    for (const FileRecord& r : selectedTaggedRecords())
         selected.insert(r.libraryId + QLatin1Char('#') + QString::number(r.id));
 
     m_model->setRows(rows);
@@ -300,6 +317,20 @@ void MainWindow::clearTagSelection() {
 // ---------------------------------------------------------------------------
 
 QList<FileRecord> MainWindow::selectedRecords() const {
+    QList<FileRecord> out;
+    if (m_tabs && m_tabs->currentIndex() == 0) {  // "Browse folder" tab: files only, no folders
+        const QModelIndexList sel = m_folderView->selectionModel()->selectedRows();
+        for (const QModelIndex& idx : sel) {
+            const FolderModel::Entry& e = m_folderModel->entryAt(m_folderProxy->mapToSource(idx).row());
+            if (!e.isDir)
+                out << m_folderModel->recordFor(e);
+        }
+        return out;
+    }
+    return selectedTaggedRecords();
+}
+
+QList<FileRecord> MainWindow::selectedTaggedRecords() const {
     QList<FileRecord> out;
     const QModelIndexList rows = m_view->selectionModel()->selectedRows();
     for (const QModelIndex& idx : rows)
@@ -430,6 +461,10 @@ void MainWindow::untagSelected() {
             if (!present.contains(t, Qt::CaseInsensitive))
                 present << t;
     present.sort(Qt::CaseInsensitive);
+    if (present.isEmpty()) {
+        statusBar()->showMessage(tr("The selected files have no tags."), 4000);
+        return;
+    }
 
     TagPickDialog dlg(tr("Remove tags"), tr("Remove the checked tags from %1 file(s):").arg(sel.size()),
                       present, false, this);
@@ -441,7 +476,8 @@ void MainWindow::untagSelected() {
 }
 
 void MainWindow::removeSelectedFromLibrary() {
-    const QList<FileRecord> sel = selectedRecords();
+    QList<FileRecord> sel = selectedRecords();
+    sel.removeIf([](const FileRecord& r) { return r.id == 0; });  // not in any library
     if (sel.isEmpty())
         return;
     if (QMessageBox::question(this, tr("Remove from library"),
@@ -524,6 +560,148 @@ void MainWindow::dropEvent(QDropEvent* event) {
     event->acceptProposedAction();
     // Let the drop finish before showing modal dialogs.
     QTimer::singleShot(0, this, [this, files] { tagPaths(files); });
+}
+
+// ---------------------------------------------------------------------------
+// "Browse folder" tab: like a file manager, with a Tags column
+// ---------------------------------------------------------------------------
+
+QWidget* MainWindow::buildBrowseTab() {
+    auto* page = new QWidget(this);
+    auto* v = new QVBoxLayout(page);
+    v->setContentsMargins(6, 6, 6, 6);
+
+    auto* bar = new QHBoxLayout;
+    auto* up = new QPushButton(tr("Up"), page);
+    auto* drives = new QPushButton(tr("Drives"), page);
+    auto* browse = new QPushButton(tr("Browse…"), page);
+    auto* refresh = new QPushButton(tr("Refresh"), page);
+    m_pathEdit = new QLineEdit(page);
+    m_pathEdit->setPlaceholderText(tr("Type a folder path and press Enter"));
+    bar->addWidget(up);
+    bar->addWidget(drives);
+    bar->addWidget(m_pathEdit, 1);
+    bar->addWidget(browse);
+    bar->addWidget(refresh);
+    v->addLayout(bar);
+
+    auto* driveMenu = new QMenu(drives);
+    drives->setMenu(driveMenu);
+    connect(driveMenu, &QMenu::aboutToShow, this, [this, driveMenu] {
+        driveMenu->clear();  // rebuilt each time so USB drives show up
+        for (const QFileInfo& d : QDir::drives()) {
+            const QString root = d.absoluteFilePath();
+            QAction* a = driveMenu->addAction(QDir::toNativeSeparators(root));
+            connect(a, &QAction::triggered, this, [this, root] { navigateTo(root); });
+        }
+    });
+
+    m_folderModel = new FolderModel(this);
+    m_folderProxy = new QSortFilterProxyModel(this);
+    m_folderProxy->setSourceModel(m_folderModel);
+    m_folderProxy->setSortRole(Qt::UserRole);
+
+    m_folderView = new QTableView(page);
+    m_folderView->setModel(m_folderProxy);
+    m_folderView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_folderView->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_folderView->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_folderView->setSortingEnabled(true);
+    m_folderView->setAlternatingRowColors(true);
+    m_folderView->setShowGrid(false);
+    m_folderView->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_folderView->verticalHeader()->hide();
+    m_folderView->horizontalHeader()->setStretchLastSection(true);
+    m_folderView->sortByColumn(FolderModel::Name, Qt::AscendingOrder);
+    m_folderView->setColumnWidth(FolderModel::Name, 320);
+    m_folderView->setColumnWidth(FolderModel::Tags, 220);
+    m_folderView->setColumnWidth(FolderModel::Size, 90);
+    m_folderView->setColumnWidth(FolderModel::Modified, 130);
+    v->addWidget(m_folderView, 1);
+
+    v->addWidget(new QLabel(
+        tr("Select files, then right-click → Add tags… (or Ctrl+T). Double-click a folder to open it."),
+        page));
+
+    connect(up, &QPushButton::clicked, this, &MainWindow::goUp);
+    connect(browse, &QPushButton::clicked, this, &MainWindow::chooseFolder);
+    connect(refresh, &QPushButton::clicked, this, [this] {
+        m_folderModel->refresh();
+        onSelectionChanged();
+    });
+    connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { navigateTo(m_pathEdit->text()); });
+    connect(m_folderView, &QTableView::doubleClicked, this, &MainWindow::browseOpenItem);
+    connect(m_folderView, &QTableView::customContextMenuRequested, this,
+            &MainWindow::showBrowseContextMenu);
+    connect(m_folderView->selectionModel(), &QItemSelectionModel::selectionChanged, this,
+            &MainWindow::onSelectionChanged);
+    return page;
+}
+
+void MainWindow::navigateTo(const QString& path) {
+    QString p = QDir::cleanPath(QDir::fromNativeSeparators(path.trimmed()));
+    if (p.size() == 2 && p.at(1) == QLatin1Char(':'))
+        p += QLatin1Char('/');  // "E:" alone means "current folder on E:"
+    if (p.isEmpty() || !m_folderModel->setFolder(p)) {
+        statusBar()->showMessage(tr("Folder not found: %1").arg(path), 5000);
+        m_pathEdit->setText(QDir::toNativeSeparators(m_folderModel->folder()));
+        return;
+    }
+    m_pathEdit->setText(QDir::toNativeSeparators(m_folderModel->folder()));
+    QSettings s(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
+                QStringLiteral("TagNavigator"));
+    s.setValue(QStringLiteral("browse/lastDir"), m_folderModel->folder());
+    onSelectionChanged();
+}
+
+void MainWindow::goUp() {
+    QDir d(m_folderModel->folder());
+    if (d.cdUp())
+        navigateTo(d.absolutePath());
+}
+
+void MainWindow::chooseFolder() {
+    const QString dir = QFileDialog::getExistingDirectory(this, tr("Choose a folder"),
+                                                          m_folderModel->folder());
+    if (!dir.isEmpty())
+        navigateTo(dir);
+}
+
+void MainWindow::browseOpenItem(const QModelIndex& index) {
+    const QModelIndex src = m_folderProxy->mapToSource(index);
+    if (!src.isValid())
+        return;
+    const QString path = m_folderModel->entryAt(src.row()).absPath;
+    const bool isDir = m_folderModel->entryAt(src.row()).isDir;
+    if (isDir)
+        navigateTo(path);
+    else
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+}
+
+void MainWindow::showBrowseContextMenu(const QPoint& pos) {
+    if (!m_folderView->indexAt(pos).isValid())
+        return;
+    QMenu menu(this);
+    QAction* open = menu.addAction(tr("Open"));
+    connect(open, &QAction::triggered, this,
+            [this] { browseOpenItem(m_folderView->currentIndex()); });
+    menu.addAction(tr("Show in Explorer"), this, &MainWindow::showCurrentInExplorer);
+    menu.addAction(tr("Copy path"), this, &MainWindow::copyCurrentPath);
+    menu.addSeparator();
+    menu.addAction(tr("Add tags…"), this, &MainWindow::tagSelected);
+    menu.addAction(tr("Remove tags…"), this, &MainWindow::untagSelected);
+    menu.addAction(tr("Remove from library"), this, &MainWindow::removeSelectedFromLibrary);
+    menu.exec(m_folderView->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::onAllFiles(const QList<FileRecord>& rows) {
+    QHash<QString, FileRecord> map;
+    map.reserve(rows.size());
+    for (const FileRecord& r : rows)
+        map.insert(FolderModel::keyFor(r.absPath), r);
+    m_folderModel->setTagged(map);
+    onSelectionChanged();  // refresh the preview's tag list
 }
 
 // ---------------------------------------------------------------------------
