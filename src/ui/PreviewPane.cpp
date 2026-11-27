@@ -65,7 +65,7 @@ void PreviewPane::updateImage() {
     if (m_imagePath.isEmpty())
         return;
     QImageReader reader(m_imagePath);
-    reader.setAutoTransformEnabled(true);
+    reader.setAutoTransform(true);
     const QSize target = m_image->size().expandedTo(QSize(64, 64));
     QSize size = reader.size();
     if (size.isValid() && (size.width() > target.width() || size.height() > target.height())) {
