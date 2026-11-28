@@ -1,11 +1,14 @@
 #pragma once
 
 #include "core/Types.h"
+#include "core/fileops.h"
 
 #include <QMainWindow>
 #include <QModelIndex>
 
+class QAction;
 class QComboBox;
+class QDockWidget;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -40,6 +43,14 @@ private slots:
     void chooseFolder();
     void browseOpenItem(const QModelIndex& index);
     void showBrowseContextMenu(const QPoint& pos);
+    void browseOpenWith();
+    void browseCut();
+    void browseCopy();
+    void browsePaste();
+    void browseRename();
+    void browseDelete(bool permanent);
+    void browseMoveTo();
+    void undo();
     void triggerQuery();
     void applyTagSearch();
     void clearTagSelection();
@@ -68,6 +79,25 @@ private:
     void tagPaths(const QStringList& paths);
     QStringList checkedTags() const;
     QWidget* buildBrowseTab();
+    void createBrowseActions();
+    QStringList selectedBrowsePaths() const;  // files and folders
+    int taggedCountUnder(const QStringList& paths) const;
+    // Runs a shell file operation, then makes the tags follow and refreshes the listing.
+    void runFileOp(platform::FileOp op, const QStringList& sources, const QString& target = {});
+    bool anyTagged(const QList<FileRecord>& rows) const;
+
+    // Undo (Ctrl+Z) for file operations and tag edits made in this app.
+    struct UndoStep {
+        enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved };
+        Kind kind = FileMove;
+        QString text;                                // e.g. "Move 3 item(s)"
+        QList<QPair<QString, QString>> pairs;        // FileMove / FileCopy: (old, new)
+        QStringList paths;                           // Recycle: deleted paths
+        QList<QPair<QString, QStringList>> pathTags; // tags to put back (Recycle, TagsRemoved)
+                                                     // or take off (TagsAdded)
+    };
+    void pushUndo(const UndoStep& step);
+    void updateUndoAction();
     QList<FileRecord> selectedRecords() const;        // of the visible tab
     QList<FileRecord> selectedTaggedRecords() const;  // of the "Tagged files" tab
     void openRecord(const FileRecord& rec);
@@ -89,6 +119,21 @@ private:
     QSortFilterProxyModel* m_folderProxy = nullptr;
     QTableView* m_folderView = nullptr;
     QLineEdit* m_pathEdit = nullptr;
+    QAction* m_actOpen = nullptr;
+    QAction* m_actOpenWith = nullptr;
+    QAction* m_actCut = nullptr;
+    QAction* m_actCopy = nullptr;
+    QAction* m_actPaste = nullptr;
+    QAction* m_actRename = nullptr;
+    QAction* m_actDelete = nullptr;
+    QAction* m_actDeleteForever = nullptr;
+    QAction* m_actMoveTo = nullptr;
+    QDockWidget* m_tagDock = nullptr;
+    QDockWidget* m_previewDock = nullptr;
+    QAction* m_actUndo = nullptr;
+    QList<UndoStep> m_undo;
+    QStringList m_clipPaths;  // Browse tab clipboard (internal, so tags can follow)
+    bool m_clipCut = false;
     int m_tagCount = 0;
 };
 

@@ -4,8 +4,15 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QLocale>
+#include <QMimeData>
 
 namespace tagnav {
+
+namespace {
+// Internal format only: dragging rows out to Explorer is not offered, because
+// Explorer would move the files without updating their tags.
+const QString kMime = QStringLiteral("application/x-tagnav-paths");
+}  // namespace
 
 FolderModel::FolderModel(QObject* parent) : QAbstractTableModel(parent) {}
 
@@ -164,6 +171,82 @@ QVariant FolderModel::headerData(int section, Qt::Orientation orientation, int r
         return tr("Type");
     }
     return {};
+}
+
+Qt::ItemFlags FolderModel::flags(const QModelIndex& index) const {
+    Qt::ItemFlags f = QAbstractTableModel::flags(index);
+    if (!index.isValid() || index.row() >= m_entries.size())
+        return f;
+    f |= Qt::ItemIsDragEnabled;
+    if (index.column() == Name)
+        f |= Qt::ItemIsEditable;
+    if (m_entries.at(index.row()).isDir)
+        f |= Qt::ItemIsDropEnabled;
+    return f;
+}
+
+bool FolderModel::setData(const QModelIndex& index, const QVariant& value, int role) {
+    if (role != Qt::EditRole || !index.isValid() || index.column() != Name ||
+        index.row() >= m_entries.size())
+        return false;
+    const Entry& e = m_entries.at(index.row());
+    const QString name = value.toString().trimmed();
+    if (!name.isEmpty() && name != e.name)
+        emit renameRequested(e.absPath, name);
+    return false;  // the listing is refreshed after the real rename
+}
+
+QStringList FolderModel::mimeTypes() const {
+    return {kMime};
+}
+
+QMimeData* FolderModel::mimeData(const QModelIndexList& indexes) const {
+    QStringList paths;
+    for (const QModelIndex& idx : indexes) {
+        if (!idx.isValid() || idx.row() >= m_entries.size())
+            continue;
+        const QString& p = m_entries.at(idx.row()).absPath;
+        if (!paths.contains(p))
+            paths << p;
+    }
+    auto* data = new QMimeData;
+    data->setData(kMime, paths.join(QLatin1Char('\n')).toUtf8());
+    return data;
+}
+
+Qt::DropActions FolderModel::supportedDragActions() const {
+    return Qt::MoveAction | Qt::CopyAction;
+}
+
+Qt::DropActions FolderModel::supportedDropActions() const {
+    return Qt::MoveAction | Qt::CopyAction;
+}
+
+QStringList FolderModel::pathsIn(const QMimeData* data) {
+    if (!data || !data->hasFormat(kMime))
+        return {};
+    return QString::fromUtf8(data->data(kMime)).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+}
+
+bool FolderModel::canDropMimeData(const QMimeData* data, Qt::DropAction action, int, int,
+                                  const QModelIndex& parent) const {
+    if (action != Qt::MoveAction && action != Qt::CopyAction)
+        return false;
+    if (!parent.isValid() || parent.row() >= m_entries.size() || !m_entries.at(parent.row()).isDir)
+        return false;
+    const QStringList paths = pathsIn(data);
+    const QString dest = m_entries.at(parent.row()).absPath;
+    return !paths.isEmpty() && !paths.contains(dest, Qt::CaseInsensitive);
+}
+
+bool FolderModel::dropMimeData(const QMimeData* data, Qt::DropAction action, int row, int column,
+                               const QModelIndex& parent) {
+    if (!canDropMimeData(data, action, row, column, parent))
+        return false;
+    emit dropRequested(pathsIn(data), m_entries.at(parent.row()).absPath,
+                       action == Qt::CopyAction);
+    // false: the view must not remove or clear the dragged rows itself.
+    return false;
 }
 
 }  // namespace tagnav

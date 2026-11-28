@@ -56,6 +56,11 @@ public:
     bool addTags(const QStringList& absPaths, const QStringList& tags, QString* err);
     bool removeTags(const QList<qint64>& fileIds, const QStringList& tags, QString* err);
     bool removeFiles(const QList<qint64>& fileIds, QString* err);
+    // Files were moved or renamed on disk: point each id at its new absolute path
+    // (tags stay). A tagged row already at the new path (the file was overwritten)
+    // is dropped. New paths outside this library are skipped.
+    // Returns the number of rows moved, or -1 on error.
+    int relocate(const QList<QPair<qint64, QString>>& moves, QString* err);
 
     QList<TagInfo> allTags(QString* err);
     QList<FileRecord> query(const QueryParams& params, QString* err);

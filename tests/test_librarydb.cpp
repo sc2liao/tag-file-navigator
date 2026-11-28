@@ -44,6 +44,7 @@ private slots:
     void jsonRoundTrip();
     void rejectsForeignDatabase();
     void tagNamesAreCaseInsensitive();
+    void relocateKeepsTags();
 };
 
 void TestLibraryDb::tagAndQuery() {
@@ -236,6 +237,51 @@ void TestLibraryDb::rejectsForeignDatabase() {
 void TestLibraryDb::tagNamesAreCaseInsensitive() {
     QCOMPARE(LibraryDb::normalizeTags({" Work ", "work", "", "  ", "Home  Office"}),
              QStringList({"Work", "Home Office"}));
+}
+
+void TestLibraryDb::relocateKeepsTags() {
+    QTemporaryDir tmp;
+    const QString dbPath = tmp.path() + "/.tagnav/tags.db";
+    const QString a = makeFile(tmp.path(), "in/a.txt", "aaa");
+    const QString b = makeFile(tmp.path(), "in/b.txt", "bbbb");
+
+    LibraryDb db("t_relocate");
+    QString err;
+    QVERIFY2(db.open(dbPath, true, &err), qPrintable(err));
+    QVERIFY(db.addTags({a}, {"alpha"}, &err));
+    QVERIFY(db.addTags({b}, {"beta"}, &err));
+    QList<FileRecord> rows = db.query(QueryParams(), &err);
+    QCOMPARE(int(rows.size()), 2);
+    const qint64 idA = rows.at(0).name == "a.txt" ? rows.at(0).id : rows.at(1).id;
+
+    // Rename a.txt -> moved/c.txt on disk, then relocate the row.
+    QVERIFY(QDir().mkpath(tmp.path() + "/moved"));
+    const QString c = tmp.path() + "/moved/c.txt";
+    QVERIFY(QFile::rename(a, c));
+    QCOMPARE(db.relocate({{idA, c}}, &err), 1);
+    QVERIFY(err.isEmpty());
+
+    QueryParams p;
+    p.tags = {"alpha"};
+    rows = db.query(p, &err);
+    QCOMPARE(int(rows.size()), 1);
+    QCOMPARE(rows.first().relPath, QStringLiteral("moved/c.txt"));
+    QCOMPARE(rows.first().name, QStringLiteral("c.txt"));
+    QVERIFY(!rows.first().missing);
+
+    // Overwrite: move c.txt onto b.txt. b's row (and its now unused tag) goes away.
+    QVERIFY(QFile::remove(b));
+    QVERIFY(QFile::rename(c, b));
+    QCOMPARE(db.relocate({{idA, b}}, &err), 1);
+    rows = db.query(QueryParams(), &err);
+    QCOMPARE(int(rows.size()), 1);
+    QCOMPARE(rows.first().relPath, QStringLiteral("in/b.txt"));
+    QCOMPARE(rows.first().tags, QStringList({"alpha"}));
+    QCOMPARE(int(db.allTags(&err).size()), 1);
+
+    // A target outside the library root is skipped, not stored.
+    QCOMPARE(db.relocate({{idA, "/definitely/outside/x.txt"}}, &err), 0);
+    QCOMPARE(db.query(QueryParams(), &err).first().relPath, QStringLiteral("in/b.txt"));
 }
 
 QTEST_GUILESS_MAIN(TestLibraryDb)

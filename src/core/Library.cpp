@@ -115,6 +115,17 @@ void LibraryWorker::removeFiles(QList<qint64> ids) {
     emit changed();
 }
 
+void LibraryWorker::relocate(QList<QPair<qint64, QString>> moves) {
+    if (!guard())
+        return;
+    QString err;
+    if (m_db.relocate(moves, &err) < 0) {
+        fail(err);
+        return;
+    }
+    emit changed();
+}
+
 void LibraryWorker::checkFiles() {
     if (!guard())
         return;
@@ -354,6 +365,10 @@ void Library::untag(const QList<qint64>& ids, const QStringList& tags) {
 
 void Library::removeFiles(const QList<qint64>& ids) {
     post([w = m_worker, ids] { w->removeFiles(ids); });
+}
+
+void Library::relocate(const QList<QPair<qint64, QString>>& moves) {
+    post([w = m_worker, moves] { w->relocate(moves); });
 }
 
 void Library::checkFiles() {

@@ -36,6 +36,7 @@
 #include <QSettings>
 #include <QSortFilterProxyModel>
 #include <QStatusBar>
+#include <QStyledItemDelegate>
 #include <QTableView>
 #include <QTabWidget>
 #include <QTimer>
@@ -43,6 +44,44 @@
 #include <QVBoxLayout>
 
 namespace tagnav {
+
+namespace {
+
+// A strong selection colour that stays visible when the table does not have
+// focus (the native style turns an unfocused selection pale grey), plus a
+// light hover highlight so the row under the mouse is easy to follow.
+void applySelectionStyle(QTableView* view) {
+    view->setStyleSheet(QStringLiteral(
+        "QTableView { selection-background-color: #0a64d6; selection-color: #ffffff; }"
+        "QTableView::item:selected { background: #0a64d6; color: #ffffff; }"
+        "QTableView::item:selected:!active { background: #2f78dc; color: #ffffff; }"
+        "QTableView::item:hover:!selected { background: rgba(10, 100, 214, 40); }"));
+}
+
+bool pathIsUnder(const QString& path, const QString& dir) {
+    if (!path.startsWith(dir, Qt::CaseInsensitive))
+        return false;
+    return path.size() == dir.size() || dir.endsWith(QLatin1Char('/')) ||
+           path.at(dir.size()) == QLatin1Char('/');
+}
+
+// In-place rename editor that pre-selects the name without the extension, like Explorer.
+class RenameDelegate : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void setEditorData(QWidget* editor, const QModelIndex& index) const override {
+        QStyledItemDelegate::setEditorData(editor, index);
+        auto* edit = qobject_cast<QLineEdit*>(editor);
+        if (!edit)
+            return;
+        const QString text = edit->text();
+        const qsizetype dot = text.lastIndexOf(QLatin1Char('.'));
+        const int len = static_cast<int>(dot > 0 ? dot : text.size());
+        QTimer::singleShot(0, edit, [edit, len] { edit->setSelection(0, len); });
+    }
+};
+
+}  // namespace
 
 MainWindow::MainWindow(LibraryManager* manager, QWidget* parent)
     : QMainWindow(parent), m_manager(manager) {
@@ -100,6 +139,7 @@ void MainWindow::buildUi() {
     m_view->setColumnWidth(FileTableModel::Folder, 260);
     m_view->setColumnWidth(FileTableModel::Size, 80);
     m_view->setColumnWidth(FileTableModel::Modified, 130);
+    applySelectionStyle(m_view);
     v->addWidget(m_view, 1);
 
     m_tabs = new QTabWidget(this);
@@ -134,6 +174,7 @@ void MainWindow::buildUi() {
     tv->addWidget(clear);
 
     auto* tagDock = new QDockWidget(tr("Tags"), this);
+    m_tagDock = tagDock;
     tagDock->setObjectName(QStringLiteral("tagDock"));
     tagDock->setWidget(tagBox);
     addDockWidget(Qt::LeftDockWidgetArea, tagDock);
@@ -146,6 +187,7 @@ void MainWindow::buildUi() {
     // --- right dock: preview ------------------------------------------------
     m_preview = new PreviewPane(this);
     auto* previewDock = new QDockWidget(tr("Preview"), this);
+    m_previewDock = previewDock;
     previewDock->setObjectName(QStringLiteral("previewDock"));
     previewDock->setWidget(m_preview);
     addDockWidget(Qt::RightDockWidgetArea, previewDock);
@@ -172,12 +214,31 @@ void MainWindow::buildMenus() {
     file->addSeparator();
     file->addAction(tr("&Quit"), this, &QWidget::close)->setShortcut(QKeySequence::Quit);
 
+    QMenu* edit = menuBar()->addMenu(tr("&Edit"));
+    m_actUndo = edit->addAction(tr("&Undo"), this, &MainWindow::undo);
+    m_actUndo->setShortcut(QKeySequence::Undo);
+    updateUndoAction();
+
+    // Closed side panels come back from here.
+    QMenu* view = menuBar()->addMenu(tr("&View"));
+    QAction* showTags = m_tagDock->toggleViewAction();
+    showTags->setText(tr("&Tags panel (left)"));
+    view->addAction(showTags);
+    QAction* showPreview = m_previewDock->toggleViewAction();
+    showPreview->setText(tr("&Preview panel (right)"));
+    view->addAction(showPreview);
+    view->addSeparator();
+    view->addAction(tr("&Show all panels"), this, [this] {
+        m_tagDock->show();
+        m_previewDock->show();
+    });
+
     QMenu* tags = menuBar()->addMenu(tr("&Tags"));
     tags->addAction(tr("&Add tags to selected…"), this, &MainWindow::tagSelected)
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_T));
     tags->addAction(tr("&Remove tags from selected…"), this, &MainWindow::untagSelected);
     tags->addSeparator();
-    tags->addAction(tr("Remove selected from &library"), this, &MainWindow::removeSelectedFromLibrary);
+    tags->addAction(tr("Remove a&ll tags from selected"), this, &MainWindow::removeSelectedFromLibrary);
 
     QMenu* tools = menuBar()->addMenu(tr("T&ools"));
     tools->addAction(tr("&Libraries…"), this, &MainWindow::showLibraries);
@@ -404,9 +465,26 @@ void MainWindow::tagPaths(const QStringList& paths) {
     if (tags.isEmpty())
         return;
 
+    // For undo: per file, only the tags it did not have yet.
+    UndoStep step;
+    step.kind = UndoStep::TagsAdded;
+    step.text = tr("Add tags to %n file(s)", nullptr, static_cast<int>(accepted.size()));
+    const auto& tagged = m_folderModel->tagged();
+    for (const QString& p : std::as_const(accepted)) {
+        const QStringList had = tagged.value(FolderModel::keyFor(p)).tags;
+        QStringList added;
+        for (const QString& t : LibraryDb::normalizeTags(tags))
+            if (!had.contains(t, Qt::CaseInsensitive))
+                added << t;
+        if (!added.isEmpty())
+            step.pathTags.append({QDir::cleanPath(p), added});
+    }
+
     QString err;
     if (!m_manager->tagFiles(accepted, tags, &err))
         QMessageBox::warning(this, tr("Tags not saved"), err);
+    else if (!step.pathTags.isEmpty())
+        pushUndo(step);
 }
 
 void MainWindow::addFiles() {
@@ -462,7 +540,8 @@ void MainWindow::untagSelected() {
                 present << t;
     present.sort(Qt::CaseInsensitive);
     if (present.isEmpty()) {
-        statusBar()->showMessage(tr("The selected files have no tags."), 4000);
+        QMessageBox::information(this, tr("Remove tags"),
+                                 tr("The selected file(s) have no tags, so there is nothing to remove."));
         return;
     }
 
@@ -471,19 +550,57 @@ void MainWindow::untagSelected() {
     if (dlg.exec() != QDialog::Accepted)
         return;
     const QStringList tags = dlg.selectedTags();
-    if (!tags.isEmpty())
-        m_manager->untag(sel, tags);
+    if (tags.isEmpty())
+        return;
+    UndoStep step;
+    step.kind = UndoStep::TagsRemoved;
+    step.text = tr("Remove tags from %n file(s)", nullptr, static_cast<int>(sel.size()));
+    for (const FileRecord& r : sel) {
+        QStringList removed;
+        for (const QString& t : r.tags)
+            if (tags.contains(t, Qt::CaseInsensitive))
+                removed << t;
+        if (!removed.isEmpty())
+            step.pathTags.append({QDir::cleanPath(r.absPath), removed});
+    }
+    m_manager->untag(sel, tags);
+    if (!step.pathTags.isEmpty())
+        pushUndo(step);
 }
 
 void MainWindow::removeSelectedFromLibrary() {
     QList<FileRecord> sel = selectedRecords();
-    sel.removeIf([](const FileRecord& r) { return r.id == 0; });  // not in any library
-    if (sel.isEmpty())
+    if (sel.isEmpty()) {
+        statusBar()->showMessage(tr("Select one or more files first."), 4000);
         return;
-    if (QMessageBox::question(this, tr("Remove from library"),
-                              tr("Remove %1 file(s) and all their tags from the library?\n"
-                                 "The files themselves are not deleted.").arg(sel.size())) == QMessageBox::Yes)
-        m_manager->removeFiles(sel);
+    }
+    sel.removeIf([](const FileRecord& r) { return r.id == 0; });  // not in any library
+    if (sel.isEmpty()) {
+        QMessageBox::information(this, tr("Remove all tags"),
+                                 tr("The selected file(s) have no tags, so there is nothing to remove."));
+        return;
+    }
+    // A file without tags is not kept in a library, so "remove all tags" and
+    // "remove from library" are the same thing. The files on disk are not touched.
+    if (QMessageBox::question(this, tr("Remove all tags"),
+                              tr("Remove all tags from %n file(s)?\nThe files themselves are not "
+                                 "changed. Ctrl+Z brings the tags back.",
+                                 nullptr, static_cast<int>(sel.size()))) != QMessageBox::Yes)
+        return;
+    UndoStep step;
+    step.kind = UndoStep::TagsRemoved;
+    step.text = tr("Remove all tags from %n file(s)", nullptr, static_cast<int>(sel.size()));
+    for (const FileRecord& r : std::as_const(sel))
+        step.pathTags.append({QDir::cleanPath(r.absPath), r.tags});
+    m_manager->removeFiles(sel);
+    pushUndo(step);
+}
+
+bool MainWindow::anyTagged(const QList<FileRecord>& rows) const {
+    for (const FileRecord& r : rows)
+        if (r.id != 0 && !r.tags.isEmpty())
+            return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -527,7 +644,7 @@ void MainWindow::showContextMenu(const QPoint& pos) {
     menu.addSeparator();
     menu.addAction(tr("Add tags…"), this, &MainWindow::tagSelected);
     menu.addAction(tr("Remove tags…"), this, &MainWindow::untagSelected);
-    menu.addAction(tr("Remove from library"), this, &MainWindow::removeSelectedFromLibrary);
+    menu.addAction(tr("Remove all tags"), this, &MainWindow::removeSelectedFromLibrary);
     menu.exec(m_view->viewport()->mapToGlobal(pos));
 }
 
@@ -617,11 +734,37 @@ QWidget* MainWindow::buildBrowseTab() {
     m_folderView->setColumnWidth(FolderModel::Tags, 220);
     m_folderView->setColumnWidth(FolderModel::Size, 90);
     m_folderView->setColumnWidth(FolderModel::Modified, 130);
+    applySelectionStyle(m_folderView);
+    m_folderView->setItemDelegateForColumn(FolderModel::Name, new RenameDelegate(m_folderView));
+    // Drag rows onto a folder row to move them (hold Ctrl to copy).
+    m_folderView->setDragEnabled(true);
+    m_folderView->setAcceptDrops(true);
+    m_folderView->setDropIndicatorShown(true);
+    m_folderView->setDragDropOverwriteMode(false);
+    m_folderView->setDragDropMode(QAbstractItemView::DragDrop);
+    m_folderView->setDefaultDropAction(Qt::MoveAction);
     v->addWidget(m_folderView, 1);
 
     v->addWidget(new QLabel(
-        tr("Select files, then right-click → Add tags… (or Ctrl+T). Double-click a folder to open it."),
+        tr("Select files, then right-click → Add tags… (Ctrl+T). Right-click for open with, cut/copy/paste, "
+           "rename (F2), delete (Del) and move. Drag onto a folder to move it there."),
         page));
+
+    createBrowseActions();
+    connect(m_folderModel, &FolderModel::renameRequested, this,
+            [this](const QString& path, const QString& name) {
+                // Deferred: the editor is still committing when this arrives.
+                QTimer::singleShot(0, this, [this, path, name] {
+                    runFileOp(platform::FileOp::Rename, {path}, name);
+                });
+            });
+    connect(m_folderModel, &FolderModel::dropRequested, this,
+            [this](const QStringList& paths, const QString& dest, bool copy) {
+                // Deferred: let the drag & drop loop finish before the shell shows dialogs.
+                QTimer::singleShot(0, this, [this, paths, dest, copy] {
+                    runFileOp(copy ? platform::FileOp::Copy : platform::FileOp::Move, paths, dest);
+                });
+            });
 
     connect(up, &QPushButton::clicked, this, &MainWindow::goUp);
     connect(browse, &QPushButton::clicked, this, &MainWindow::chooseFolder);
@@ -679,20 +822,349 @@ void MainWindow::browseOpenItem(const QModelIndex& index) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
+void MainWindow::createBrowseActions() {
+    // WidgetShortcut: the keys only act while the folder list has focus (not while
+    // typing in the path box or in the rename editor).
+    auto make = [this](const QString& text, const QKeySequence& key, auto slot) {
+        auto* a = new QAction(text, m_folderView);
+        if (!key.isEmpty())
+            a->setShortcut(key);
+        a->setShortcutContext(Qt::WidgetShortcut);
+        m_folderView->addAction(a);
+        connect(a, &QAction::triggered, this, slot);
+        return a;
+    };
+    m_actOpen = make(tr("Open"), QKeySequence(Qt::Key_Return),
+                     [this] { browseOpenItem(m_folderView->currentIndex()); });
+    m_actOpenWith = make(tr("Open with…"), QKeySequence(), [this] { browseOpenWith(); });
+    m_actCut = make(tr("Cut"), QKeySequence::Cut, [this] { browseCut(); });
+    m_actCopy = make(tr("Copy"), QKeySequence::Copy, [this] { browseCopy(); });
+    m_actPaste = make(tr("Paste"), QKeySequence::Paste, [this] { browsePaste(); });
+    m_actRename = make(tr("Rename"), QKeySequence(Qt::Key_F2), [this] { browseRename(); });
+    m_actDelete = make(tr("Delete (to Recycle Bin)"), QKeySequence(Qt::Key_Delete), [this] { browseDelete(false); });
+    m_actDeleteForever = make(tr("Delete permanently (cannot be undone)"), QKeySequence(Qt::SHIFT | Qt::Key_Delete),
+                              [this] { browseDelete(true); });
+    m_actMoveTo = make(tr("Move to…"), QKeySequence(), [this] { browseMoveTo(); });
+    make(tr("Up"), QKeySequence(Qt::Key_Backspace), [this] { goUp(); });
+}
+
 void MainWindow::showBrowseContextMenu(const QPoint& pos) {
-    if (!m_folderView->indexAt(pos).isValid())
-        return;
     QMenu menu(this);
-    QAction* open = menu.addAction(tr("Open"));
-    connect(open, &QAction::triggered, this,
-            [this] { browseOpenItem(m_folderView->currentIndex()); });
+    m_actPaste->setEnabled(!m_clipPaths.isEmpty());
+    if (!m_folderView->indexAt(pos).isValid()) {
+        // Empty area: act on the folder itself.
+        menu.addAction(m_actPaste);
+        menu.exec(m_folderView->viewport()->mapToGlobal(pos));
+        return;
+    }
+    const QModelIndex src = m_folderProxy->mapToSource(m_folderView->currentIndex());
+    const bool oneFile = selectedBrowsePaths().size() == 1 && src.isValid() &&
+                         !m_folderModel->entryAt(src.row()).isDir;
+    m_actOpenWith->setEnabled(oneFile);
+    m_actRename->setEnabled(src.isValid());
+
+    menu.addAction(m_actOpen);
+    menu.addAction(m_actOpenWith);
     menu.addAction(tr("Show in Explorer"), this, &MainWindow::showCurrentInExplorer);
     menu.addAction(tr("Copy path"), this, &MainWindow::copyCurrentPath);
     menu.addSeparator();
+    menu.addAction(m_actCut);
+    menu.addAction(m_actCopy);
+    menu.addAction(m_actPaste);
+    menu.addSeparator();
+    menu.addAction(m_actRename);
+    menu.addAction(m_actMoveTo);
+    menu.addAction(m_actDelete);
+    menu.addAction(m_actDeleteForever);
+    menu.addSeparator();
     menu.addAction(tr("Add tags…"), this, &MainWindow::tagSelected);
-    menu.addAction(tr("Remove tags…"), this, &MainWindow::untagSelected);
-    menu.addAction(tr("Remove from library"), this, &MainWindow::removeSelectedFromLibrary);
+    if (anyTagged(selectedRecords())) {
+        menu.addAction(tr("Remove tags…"), this, &MainWindow::untagSelected);
+        menu.addAction(tr("Remove all tags"), this, &MainWindow::removeSelectedFromLibrary);
+    } else {
+        QAction* none = menu.addAction(tr("(No tags on the selection)"));
+        none->setEnabled(false);
+    }
     menu.exec(m_folderView->viewport()->mapToGlobal(pos));
+    m_actOpenWith->setEnabled(true);
+    m_actRename->setEnabled(true);
+    m_actPaste->setEnabled(true);
+}
+
+QStringList MainWindow::selectedBrowsePaths() const {
+    QStringList out;
+    const QModelIndexList sel = m_folderView->selectionModel()->selectedRows();
+    for (const QModelIndex& idx : sel)
+        out << m_folderModel->entryAt(m_folderProxy->mapToSource(idx).row()).absPath;
+    return out;
+}
+
+int MainWindow::taggedCountUnder(const QStringList& paths) const {
+    int n = 0;
+    const auto& tagged = m_folderModel->tagged();
+    for (auto it = tagged.constBegin(); it != tagged.constEnd(); ++it) {
+        const QString p = QDir::cleanPath(it.value().absPath);
+        for (const QString& dir : paths) {
+            if (pathIsUnder(p, dir)) {
+                ++n;
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+void MainWindow::runFileOp(platform::FileOp op, const QStringList& sources, const QString& target) {
+    if (sources.isEmpty())
+        return;
+    // Recycle Bin items can be restored by Ctrl+Z: remember their tags first.
+    const QList<QPair<QString, QStringList>> tagsBefore =
+        op == platform::FileOp::Recycle ? m_manager->tagsUnder(sources)
+                                        : QList<QPair<QString, QStringList>>();
+
+    const platform::FileOpResult res =
+        platform::fileOperation(op, sources, target, static_cast<quintptr>(winId()));
+
+    const bool deleting = op == platform::FileOp::Recycle || op == platform::FileOp::Delete;
+    if (deleting)
+        m_manager->pathsDeleted(res.deleted);
+    else
+        m_manager->pathsMoved(res.done, op == platform::FileOp::Copy);
+
+    UndoStep step;
+    switch (op) {
+    case platform::FileOp::Move:
+    case platform::FileOp::Rename:
+        step.kind = UndoStep::FileMove;
+        step.pairs = res.done;
+        step.text = op == platform::FileOp::Rename
+                        ? tr("Rename")
+                        : tr("Move %n item(s)", nullptr, static_cast<int>(res.done.size()));
+        break;
+    case platform::FileOp::Copy:
+        step.kind = UndoStep::FileCopy;
+        step.pairs = res.done;
+        step.text = tr("Copy %n item(s)", nullptr, static_cast<int>(res.done.size()));
+        break;
+    case platform::FileOp::Recycle:
+        step.kind = UndoStep::Recycle;
+        step.paths = res.deleted;
+        step.text = tr("Delete %n item(s)", nullptr, static_cast<int>(res.deleted.size()));
+        for (const auto& pt : tagsBefore)
+            for (const QString& d : std::as_const(res.deleted))
+                if (pathIsUnder(pt.first, d)) {
+                    step.pathTags.append(pt);
+                    break;
+                }
+        break;
+    case platform::FileOp::Delete:
+        break;  // permanent: nothing to undo
+    }
+    if (!step.pairs.isEmpty() || !step.paths.isEmpty())
+        pushUndo(step);
+
+    if (!res.error.isEmpty()) {
+        statusBar()->showMessage(res.error, 8000);
+    } else {
+        const int n = static_cast<int>(deleting ? res.deleted.size() : res.done.size());
+        QString text;
+        switch (op) {
+        case platform::FileOp::Move:
+            text = tr("Moved %n item(s)", nullptr, n);
+            break;
+        case platform::FileOp::Copy:
+            text = tr("Copied %n item(s)", nullptr, n);
+            break;
+        case platform::FileOp::Rename:
+            text = n ? tr("Renamed") : QString();
+            break;
+        case platform::FileOp::Recycle:
+            text = tr("Moved %n item(s) to the Recycle Bin", nullptr, n);
+            break;
+        case platform::FileOp::Delete:
+            text = tr("Deleted %n item(s)", nullptr, n);
+            break;
+        }
+        if (!text.isEmpty())
+            statusBar()->showMessage(text, 5000);
+    }
+    m_folderModel->refresh();
+    onSelectionChanged();
+}
+
+// ---------------------------------------------------------------------------
+// undo (Ctrl+Z)
+// ---------------------------------------------------------------------------
+
+void MainWindow::pushUndo(const UndoStep& step) {
+    m_undo.append(step);
+    while (m_undo.size() > 30)
+        m_undo.removeFirst();
+    updateUndoAction();
+}
+
+void MainWindow::updateUndoAction() {
+    if (!m_actUndo)
+        return;
+    m_actUndo->setEnabled(!m_undo.isEmpty());
+    m_actUndo->setText(m_undo.isEmpty() ? tr("&Undo") : tr("&Undo %1").arg(m_undo.last().text));
+}
+
+void MainWindow::undo() {
+    if (m_undo.isEmpty()) {
+        statusBar()->showMessage(tr("Nothing to undo."), 3000);
+        return;
+    }
+    const UndoStep step = m_undo.takeLast();
+    updateUndoAction();
+    const auto hwnd = static_cast<quintptr>(winId());
+    QString error;
+
+    switch (step.kind) {
+    case UndoStep::FileMove: {
+        // Move each item back. When a folder and items inside it were both
+        // reported, moving the folder back is enough.
+        QList<QPair<QString, QString>> back;
+        for (const auto& p : step.pairs) {
+            bool inner = false;
+            for (const auto& q : step.pairs)
+                if (&q != &p && q.second.size() < p.second.size() && pathIsUnder(p.second, q.second))
+                    inner = true;
+            if (!inner)
+                back.append({p.second, p.first});
+        }
+        const platform::FileOpResult res = platform::moveToPaths(back, hwnd);
+        m_manager->pathsMoved(res.done, false);
+        error = res.error;
+        break;
+    }
+    case UndoStep::FileCopy: {
+        // Like Explorer: undoing a copy sends the copies to the Recycle Bin.
+        QStringList copies;
+        for (const auto& p : step.pairs)
+            copies << p.second;
+        const platform::FileOpResult res =
+            platform::fileOperation(platform::FileOp::Recycle, copies, QString(), hwnd);
+        m_manager->pathsDeleted(res.deleted);
+        error = res.error;
+        break;
+    }
+    case UndoStep::Recycle: {
+        const platform::FileOpResult res = platform::restoreFromRecycleBin(step.paths, hwnd);
+        QStringList restored;
+        for (const auto& p : res.done)
+            restored << p.second;
+        // Put the tags back on everything that came back.
+        QList<QPair<QString, QStringList>> tags;
+        for (const auto& pt : step.pathTags)
+            for (const QString& r : std::as_const(restored))
+                if (pathIsUnder(pt.first, r)) {
+                    tags.append(pt);
+                    break;
+                }
+        m_manager->restoreTags(tags);
+        error = res.error;
+        break;
+    }
+    case UndoStep::TagsAdded:
+        m_manager->removeTagsByPath(step.pathTags);
+        break;
+    case UndoStep::TagsRemoved:
+        m_manager->restoreTags(step.pathTags);
+        break;
+    }
+
+    if (!error.isEmpty())
+        QMessageBox::warning(this, tr("Undo"), tr("Undo was only partly done:\n%1").arg(error));
+    else
+        statusBar()->showMessage(tr("Undone: %1").arg(step.text), 5000);
+    m_folderModel->refresh();
+    onSelectionChanged();
+}
+
+void MainWindow::browseOpenWith() {
+    const QModelIndex src = m_folderProxy->mapToSource(m_folderView->currentIndex());
+    if (!src.isValid() || m_folderModel->entryAt(src.row()).isDir)
+        return;
+    if (!platform::openWithDialog(m_folderModel->entryAt(src.row()).absPath,
+                                  static_cast<quintptr>(winId())))
+        statusBar()->showMessage(tr("The \"Open with\" dialog is not available."), 5000);
+}
+
+void MainWindow::browseCut() {
+    m_clipPaths = selectedBrowsePaths();
+    m_clipCut = true;
+    if (!m_clipPaths.isEmpty())
+        statusBar()->showMessage(
+            tr("%n item(s) cut. Open the target folder and press Ctrl+V.", nullptr,
+               static_cast<int>(m_clipPaths.size())),
+            6000);
+}
+
+void MainWindow::browseCopy() {
+    m_clipPaths = selectedBrowsePaths();
+    m_clipCut = false;
+    if (!m_clipPaths.isEmpty())
+        statusBar()->showMessage(
+            tr("%n item(s) copied. Open the target folder and press Ctrl+V.", nullptr,
+               static_cast<int>(m_clipPaths.size())),
+            6000);
+}
+
+void MainWindow::browsePaste() {
+    QStringList paths;
+    for (const QString& p : std::as_const(m_clipPaths))
+        if (QFileInfo::exists(p))
+            paths << p;
+    if (paths.isEmpty()) {
+        m_clipPaths.clear();
+        statusBar()->showMessage(tr("Nothing to paste."), 4000);
+        return;
+    }
+    const bool cut = m_clipCut;
+    if (cut)
+        m_clipPaths.clear();  // like Explorer: cut items can be pasted once
+    runFileOp(cut ? platform::FileOp::Move : platform::FileOp::Copy, paths, m_folderModel->folder());
+}
+
+void MainWindow::browseRename() {
+    const QModelIndex cur = m_folderView->currentIndex();
+    if (!cur.isValid())
+        return;
+    const QModelIndex nameIdx = cur.siblingAtColumn(FolderModel::Name);
+    m_folderView->setCurrentIndex(nameIdx);
+    m_folderView->edit(nameIdx);
+}
+
+void MainWindow::browseDelete(bool permanent) {
+    const QStringList paths = selectedBrowsePaths();
+    if (paths.isEmpty())
+        return;
+    if (!permanent) {
+        // Windows does not ask before using the Recycle Bin, but tags cannot be
+        // restored from there, so warn when tagged files are involved.
+        const int tagged = taggedCountUnder(paths);
+        if (tagged > 0 &&
+            QMessageBox::question(this, tr("Delete"),
+                                  tr("%n tagged file(s) will be moved to the Recycle Bin.\n"
+                                     "Their tags will be removed (restoring a file does not bring "
+                                     "its tags back).\n\nContinue?",
+                                     nullptr, tagged)) != QMessageBox::Yes)
+            return;
+    }
+    // For a permanent delete the Windows shell shows its own confirmation.
+    runFileOp(permanent ? platform::FileOp::Delete : platform::FileOp::Recycle, paths);
+}
+
+void MainWindow::browseMoveTo() {
+    const QStringList paths = selectedBrowsePaths();
+    if (paths.isEmpty())
+        return;
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, tr("Move %n item(s) to folder", nullptr, static_cast<int>(paths.size())),
+        m_folderModel->folder());
+    if (!dir.isEmpty())
+        runFileOp(platform::FileOp::Move, paths, dir);
 }
 
 void MainWindow::onAllFiles(const QList<FileRecord>& rows) {

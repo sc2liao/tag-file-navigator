@@ -448,6 +448,58 @@ bool LibraryDb::removeFiles(const QList<qint64>& fileIds, QString* err) {
     return true;
 }
 
+int LibraryDb::relocate(const QList<QPair<qint64, QString>>& moves, QString* err) {
+    QSqlDatabase d = db();
+    if (!d.transaction()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        return -1;
+    }
+    QSqlQuery drop(d), up(d);
+    drop.prepare(QStringLiteral("DELETE FROM files WHERE rel_path=? AND id<>?"));
+    up.prepare(QStringLiteral("UPDATE files SET rel_path=?, name=?, size=?, mtime=?, "
+                              "file_key=COALESCE(?, file_key), missing=? WHERE id=?"));
+    int count = 0;
+    for (const auto& m : moves) {
+        const QString abs = QDir::cleanPath(m.second);
+        const QString rel = toRel(abs);
+        if (rel.isEmpty())
+            continue;  // outside this library: the caller moves it to another library
+        const QFileInfo fi(abs);
+        drop.addBindValue(rel);
+        drop.addBindValue(m.first);
+        if (!drop.exec()) {
+            fail(drop, err);
+            d.rollback();
+            return -1;
+        }
+        up.addBindValue(rel);
+        up.addBindValue(fi.fileName());
+        up.addBindValue(fi.isFile() ? fi.size() : qint64(0));
+        up.addBindValue(fi.isFile() ? fi.lastModified().toSecsSinceEpoch() : qint64(0));
+        up.addBindValue(nullableText(fi.isFile() ? keyFor(abs) : QString()));
+        up.addBindValue(fi.isFile() ? 0 : 1);
+        up.addBindValue(m.first);
+        if (!up.exec()) {
+            fail(up, err);
+            d.rollback();
+            return -1;
+        }
+        count += up.numRowsAffected() > 0 ? 1 : 0;
+    }
+    if (!cleanupOrphans(err)) {
+        d.rollback();
+        return -1;
+    }
+    if (!d.commit()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        d.rollback();
+        return -1;
+    }
+    return count;
+}
+
 // ---------------------------------------------------------------------------
 // reading
 // ---------------------------------------------------------------------------
