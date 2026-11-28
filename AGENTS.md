@@ -54,14 +54,14 @@ Targets: `tagnav_core` (static lib, no widgets), `TagNavigator` (the app), `test
 ## Code map
 
 ```
-src/core/LibraryDb.*       ONE SQLite file, synchronous, NOT thread safe. Schema, tag/query, relink, JSON.
+src/core/LibraryDb.*       ONE SQLite file, synchronous, NOT thread safe. Schema, tag/query, relink, JSON export.
 src/core/Library.*         UI-thread handle + LibraryWorker on its own QThread. State Online/Offline/Disabled.
 src/core/LibraryManager.*  All libraries: routing by path, merged results/tags, USB detection, QSettings, backups.
 src/core/DriveWatcher.*    WM_DEVICECHANGE (debounced) + 5 s poll.
 src/core/platform.*        Win32: volume serial, NTFS file id, show in Explorer. Neutral stubs elsewhere.
 src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation) + "Open with" dialog.
                            Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
-src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel, PreviewPane, TagPickDialog, LibraryDialog.
+src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel, PreviewPane, TagPickDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder).
 tests/test_librarydb.cpp   Database-layer tests.
 build_local.ps1            One-step local MinGW build.
 ```
@@ -100,7 +100,8 @@ build_local.ps1            One-step local MinGW build.
 ## Known limits / next steps
 
 - Edits made while a library is offline are refused with a message, not queued.
-- Imported JSON for the local library keeps absolute paths of the old computer (no path remapping yet).
+- No JSON import: the only JSON is the automatic backup of local libraries (`%APPDATA%/TagNavigator/backups`),
+  a readable copy for manual recovery. USB libraries need none (the db travels with the drive).
 - Preview supports images only (next: PDF via `QPdfView`, text, video via `QMediaPlayer`).
 - Image preview and `GetVolumeInformation` run on the UI thread.
 - Browse-tab file operations run the shell's IFileOperation on the UI thread (the shell shows its own

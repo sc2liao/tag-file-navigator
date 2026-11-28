@@ -72,10 +72,10 @@ public:
 
     void checkAll();
     void relinkAll(const QStringList& dirs);
-    void exportAll(const QString& dir);
-    void importInto(Library* lib, const QString& file);
 
     void saveSettings();
+    // Folder holding the automatic JSON backups of the local libraries.
+    QString backupDir() const { return m_backupDir; }
 
 signals:
     void librariesChanged();

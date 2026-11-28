@@ -41,7 +41,7 @@ private slots:
     void untagRemovesOrphans();
     void missingAndRelink();
     void usbRootIsRelative();
-    void jsonRoundTrip();
+    void jsonExport();
     void rejectsForeignDatabase();
     void tagNamesAreCaseInsensitive();
     void relocateKeepsTags();
@@ -172,7 +172,7 @@ void TestLibraryDb::usbRootIsRelative() {
     QCOMPARE(rows.first().relPath, QStringLiteral("Projects/report.pdf"));
 }
 
-void TestLibraryDb::jsonRoundTrip() {
+void TestLibraryDb::jsonExport() {
     QTemporaryDir tmp;
     const QString a = makeFile(tmp.path(), "a.txt", "1");
     const QString b = makeFile(tmp.path(), "b.txt", "22");
@@ -186,18 +186,14 @@ void TestLibraryDb::jsonRoundTrip() {
     QVERIFY(err.isEmpty());
     QCOMPARE(int(doc.value("files").toArray().size()), 2);
 
-    LibraryDb dst("t_json_dst");
-    QVERIFY(dst.open(tmp.path() + "/dst.db", true, &err));
-    QCOMPARE(dst.importJson(doc, &err), 2);
-    QCOMPARE(int(dst.allTags(&err).size()), 2);
-
-    QueryParams p;
-    p.tags = {"one"};
-    QCOMPARE(names(dst.query(p, &err)), QStringList({"a.txt"}));
-
-    QJsonObject bad;
-    bad.insert("format", "something-else");
-    QCOMPARE(dst.importJson(bad, &err), -1);
+    const QJsonArray files = doc.value("files").toArray();
+    QStringList tagsOfA;
+    for (const QJsonValue& v : files)
+        if (v.toObject().value("path").toString().endsWith("a.txt"))
+            tagsOfA = v.toObject().value("tags").toVariant().toStringList();
+    tagsOfA.sort();
+    QCOMPARE(tagsOfA, QStringList({"one", "two"}));
+    QCOMPARE(doc.value("format").toString(), QStringLiteral("tagnav-export"));
 }
 
 void TestLibraryDb::rejectsForeignDatabase() {

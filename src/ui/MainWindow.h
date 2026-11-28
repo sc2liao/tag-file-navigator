@@ -69,8 +69,6 @@ private slots:
     void showLibraries();
     void checkFiles();
     void relinkMissing();
-    void exportTags();
-    void importTags();
     void about();
 
 private:

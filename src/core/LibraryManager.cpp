@@ -595,20 +595,6 @@ QString LibraryManager::safeFileName(const QString& s) {
     return out.isEmpty() ? QStringLiteral("library") : out;
 }
 
-void LibraryManager::exportAll(const QString& dir) {
-    for (Library* lib : std::as_const(m_libs)) {
-        if (lib->state() != Library::State::Online)
-            continue;
-        lib->exportJson(dir + QLatin1Char('/') + safeFileName(lib->name()) + QStringLiteral(".tags.json"),
-                        false);
-    }
-}
-
-void LibraryManager::importInto(Library* lib, const QString& file) {
-    if (usable(lib))
-        lib->importJson(file);
-}
-
 void LibraryManager::writeBackups() {
     // The per-computer (non-USB) libraries are not portable by themselves, so keep
     // an automatic JSON copy of them. USB libraries travel with the drive.

@@ -73,9 +73,8 @@ public:
     // Returns the number re-linked, or -1 on error.
     int relinkMissing(const QStringList& searchDirs, QString* err);
 
+    // Readable copy of all tags (used for the automatic backups).
     QJsonObject exportJson(const QString& displayName, QString* err);
-    // Merges the export into this library. Returns files imported, -1 on error.
-    int importJson(const QJsonObject& doc, QString* err);
 
 private:
     QSqlDatabase db() const;

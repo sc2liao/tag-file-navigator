@@ -177,30 +177,6 @@ void LibraryWorker::exportTo(QString file, QString displayName, bool silent) {
         emit info(QStringLiteral("Exported %1").arg(QDir::toNativeSeparators(file)));
 }
 
-void LibraryWorker::importFrom(QString file) {
-    if (!guard())
-        return;
-    QFile in(file);
-    if (!in.open(QIODevice::ReadOnly)) {
-        emit info(QStringLiteral("Cannot read %1: %2").arg(file, in.errorString()));
-        return;
-    }
-    QJsonParseError pe;
-    const QJsonDocument doc = QJsonDocument::fromJson(in.readAll(), &pe);
-    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
-        emit info(QStringLiteral("Not a valid JSON file: %1").arg(pe.errorString()));
-        return;
-    }
-    QString err;
-    const int n = m_db.importJson(doc.object(), &err);
-    if (n < 0) {
-        fail(err);
-        return;
-    }
-    emit info(QStringLiteral("Imported tags for %1 file(s)").arg(n));
-    emit changed();
-}
-
 // ---------------------------------------------------------------------------
 // Library (UI thread)
 // ---------------------------------------------------------------------------
@@ -383,8 +359,5 @@ void Library::exportJson(const QString& file, bool silent) {
     post([w = m_worker, file, name = m_name, silent] { w->exportTo(file, name, silent); });
 }
 
-void Library::importJson(const QString& file) {
-    post([w = m_worker, file] { w->importFrom(file); });
-}
 
 }  // namespace tagnav

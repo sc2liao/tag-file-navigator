@@ -762,7 +762,7 @@ int LibraryDb::relinkMissing(const QStringList& searchDirsIn, QString* err) {
 }
 
 // ---------------------------------------------------------------------------
-// JSON export / import
+// JSON export (automatic backups)
 // ---------------------------------------------------------------------------
 
 QJsonObject LibraryDb::exportJson(const QString& displayName, QString* err) {
@@ -795,53 +795,6 @@ QJsonObject LibraryDb::exportJson(const QString& displayName, QString* err) {
     root.insert(QStringLiteral("library"), lib);
     root.insert(QStringLiteral("files"), files);
     return root;
-}
-
-int LibraryDb::importJson(const QJsonObject& doc, QString* err) {
-    if (doc.value(QStringLiteral("format")).toString() != QLatin1String("tagnav-export")) {
-        setErr(err, QStringLiteral("Not a Tag Navigator export file."));
-        return -1;
-    }
-    if (doc.value(QStringLiteral("version")).toInt() > 1) {
-        setErr(err, QStringLiteral("Export file was created by a newer version."));
-        return -1;
-    }
-    QSqlDatabase d = db();
-    if (!d.transaction()) {
-        noteError(d.lastError());
-        setErr(err, d.lastError().text());
-        return -1;
-    }
-    QHash<QString, qint64> cache;
-    int count = 0;
-    const QJsonArray files = doc.value(QStringLiteral("files")).toArray();
-    for (const QJsonValue& v : files) {
-        const QJsonObject f = v.toObject();
-        const QString rel = QDir::cleanPath(f.value(QStringLiteral("path")).toString());
-        const QStringList tags = normalizeTags(
-            f.value(QStringLiteral("tags")).toVariant().toStringList());
-        if (rel.isEmpty() || rel == QLatin1String(".") || tags.isEmpty())
-            continue;
-        const QFileInfo fi(toAbs(rel));
-        const bool exists = fi.isFile();
-        const qint64 size = exists ? fi.size() : f.value(QStringLiteral("size")).toInteger();
-        const qint64 mtime = exists ? fi.lastModified().toSecsSinceEpoch()
-                                    : f.value(QStringLiteral("mtime")).toInteger();
-        const qint64 id = upsertFile(rel, size, mtime, exists ? keyFor(fi.absoluteFilePath()) : QString(),
-                                     !exists, err);
-        if (id < 0 || !attachTags(id, tags, cache, err)) {
-            d.rollback();
-            return -1;
-        }
-        ++count;
-    }
-    if (!d.commit()) {
-        noteError(d.lastError());
-        setErr(err, d.lastError().text());
-        d.rollback();
-        return -1;
-    }
-    return count;
 }
 
 }  // namespace tagnav

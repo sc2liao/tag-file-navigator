@@ -33,7 +33,6 @@ public:
     void checkFiles();
     void relinkMissing(QStringList dirs);
     void exportTo(QString file, QString displayName, bool silent);
-    void importFrom(QString file);
 
 signals:
     void opened(bool ok, QString error);
@@ -94,7 +93,6 @@ public:
     void checkFiles();
     void relinkMissing(const QStringList& dirs);
     void exportJson(const QString& file, bool silent);
-    void importJson(const QString& file);
 
 signals:
     void stateChanged();

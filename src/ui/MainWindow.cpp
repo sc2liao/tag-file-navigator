@@ -246,9 +246,6 @@ void MainWindow::buildMenus() {
     tools->addAction(tr("&Check files now"), this, &MainWindow::checkFiles)
         ->setShortcut(QKeySequence(Qt::Key_F5));
     tools->addAction(tr("Re-link &missing files…"), this, &MainWindow::relinkMissing);
-    tools->addSeparator();
-    tools->addAction(tr("&Export tags (JSON)…"), this, &MainWindow::exportTags);
-    tools->addAction(tr("&Import tags (JSON)…"), this, &MainWindow::importTags);
 
     QMenu* help = menuBar()->addMenu(tr("&Help"));
     help->addAction(tr("&About"), this, &MainWindow::about);
@@ -1194,36 +1191,6 @@ void MainWindow::relinkMissing() {
         this, tr("Folder to search for missing files (for a USB disk, choose its root)"));
     if (!dir.isEmpty())
         m_manager->relinkAll({dir});
-}
-
-void MainWindow::exportTags() {
-    const QString dir = QFileDialog::getExistingDirectory(this, tr("Export tags to folder"));
-    if (!dir.isEmpty())
-        m_manager->exportAll(dir);
-}
-
-void MainWindow::importTags() {
-    QList<Library*> online;
-    for (Library* lib : m_manager->libraries())
-        if (lib->state() == Library::State::Online)
-            online << lib;
-    if (online.isEmpty()) {
-        QMessageBox::information(this, tr("Import tags"), tr("No library is online."));
-        return;
-    }
-    const QString file = QFileDialog::getOpenFileName(this, tr("Import tags"), QString(),
-                                                      tr("Tag export (*.json)"));
-    if (file.isEmpty())
-        return;
-    QStringList names;
-    for (Library* lib : online)
-        names << lib->name();
-    bool ok = false;
-    const QString chosen = QInputDialog::getItem(this, tr("Import tags"), tr("Import into library:"),
-                                                 names, 0, false, &ok);
-    if (!ok)
-        return;
-    m_manager->importInto(online.at(static_cast<int>(names.indexOf(chosen))), file);
 }
 
 void MainWindow::about() {

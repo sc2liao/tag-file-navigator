@@ -24,6 +24,7 @@ private slots:
     void removeSelected();
     void renameSelected();
     void retrySelected();
+    void showSelectedInExplorer();
     void onItemChanged(QTreeWidgetItem* item, int column);
 
 private:
