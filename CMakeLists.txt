@@ -24,9 +24,15 @@ add_library(tagnav_core STATIC
     src/core/LibraryManager.cpp
     src/core/DriveWatcher.h
     src/core/DriveWatcher.cpp
+    src/core/fileops.h
+    src/core/fileops.cpp
 )
 target_include_directories(tagnav_core PUBLIC src)
 target_link_libraries(tagnav_core PUBLIC Qt6::Core Qt6::Gui Qt6::Sql)
+if(WIN32)
+    # Shell file operations (IFileOperation), "Open with" dialog
+    target_link_libraries(tagnav_core PUBLIC ole32 shell32 uuid)
+endif()
 if(MSVC)
     target_compile_options(tagnav_core PRIVATE /W4 /permissive-)
 else()

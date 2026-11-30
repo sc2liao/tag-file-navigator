@@ -29,10 +29,10 @@ public:
     void tagFiles(QStringList paths, QStringList tags);
     void untag(QList<qint64> ids, QStringList tags);
     void removeFiles(QList<qint64> ids);
+    void relocate(QList<QPair<qint64, QString>> moves);
     void checkFiles();
     void relinkMissing(QStringList dirs);
     void exportTo(QString file, QString displayName, bool silent);
-    void importFrom(QString file);
 
 signals:
     void opened(bool ok, QString error);
@@ -89,10 +89,10 @@ public:
     void tagFiles(const QStringList& absPaths, const QStringList& tags);
     void untag(const QList<qint64>& ids, const QStringList& tags);
     void removeFiles(const QList<qint64>& ids);
+    void relocate(const QList<QPair<qint64, QString>>& moves);  // files moved/renamed on disk
     void checkFiles();
     void relinkMissing(const QStringList& dirs);
     void exportJson(const QString& file, bool silent);
-    void importJson(const QString& file);
 
 signals:
     void stateChanged();

@@ -1,22 +1,26 @@
 #include "LibraryDialog.h"
 
 #include "core/LibraryManager.h"
+#include "core/platform.h"
 
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace tagnav {
 
 namespace {
-enum Col { ColEnabled, ColName, ColStatus, ColPath };
+enum Col { ColEnabled, ColName, ColStatus, ColCovers, ColPath, ColCount };
 }
 
 LibraryDialog::LibraryDialog(LibraryManager* manager, QWidget* parent)
@@ -25,14 +29,17 @@ LibraryDialog::LibraryDialog(LibraryManager* manager, QWidget* parent)
     resize(820, 340);
 
     m_tree = new QTreeWidget(this);
-    m_tree->setColumnCount(4);
-    m_tree->setHeaderLabels({tr("Use"), tr("Name"), tr("Status"), tr("Database file")});
+    m_tree->setColumnCount(ColCount);
+    m_tree->setHeaderLabels(
+        {tr("Use"), tr("Name"), tr("Status"), tr("Files covered"), tr("Database file")});
     m_tree->setRootIsDecorated(false);
     m_tree->header()->setSectionResizeMode(ColPath, QHeaderView::Stretch);
     connect(m_tree, &QTreeWidget::itemChanged, this, &LibraryDialog::onItemChanged);
     connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem*, int col) {
         if (col == ColName)
             renameSelected();
+        else if (col == ColPath)
+            showSelectedInExplorer();
     });
 
     auto* add = new QPushButton(tr("Add existing…"), this);
@@ -40,12 +47,15 @@ LibraryDialog::LibraryDialog(LibraryManager* manager, QWidget* parent)
     auto* rename = new QPushButton(tr("Rename…"), this);
     auto* retry = new QPushButton(tr("Retry connect"), this);
     auto* remove = new QPushButton(tr("Remove from list"), this);
+    auto* reveal = new QPushButton(tr("Show in Explorer"), this);
+    reveal->setToolTip(tr("Open the folder that contains the selected library's database file"));
     auto* close = new QPushButton(tr("Close"), this);
     connect(add, &QPushButton::clicked, this, &LibraryDialog::addExisting);
     connect(create, &QPushButton::clicked, this, &LibraryDialog::createNew);
     connect(rename, &QPushButton::clicked, this, &LibraryDialog::renameSelected);
     connect(retry, &QPushButton::clicked, this, &LibraryDialog::retrySelected);
     connect(remove, &QPushButton::clicked, this, &LibraryDialog::removeSelected);
+    connect(reveal, &QPushButton::clicked, this, &LibraryDialog::showSelectedInExplorer);
     connect(close, &QPushButton::clicked, this, &QDialog::accept);
 
     auto* buttons = new QHBoxLayout;
@@ -54,11 +64,26 @@ LibraryDialog::LibraryDialog(LibraryManager* manager, QWidget* parent)
     buttons->addWidget(rename);
     buttons->addWidget(retry);
     buttons->addWidget(remove);
+    buttons->addWidget(reveal);
     buttons->addStretch(1);
     buttons->addWidget(close);
 
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(m_tree, 1);
+
+    const QString backupDir = QDir::toNativeSeparators(m_manager->backupDir());
+    auto* backups = new QLabel(
+        tr("Automatic backups of the local library (readable JSON copy, updated after each change): "
+           "<a href=\"open\">%1</a>")
+            .arg(backupDir.toHtmlEscaped()),
+        this);
+    backups->setWordWrap(true);
+    backups->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    connect(backups, &QLabel::linkActivated, this, [this] {
+        QDir().mkpath(m_manager->backupDir());
+        QDesktopServices::openUrl(QUrl::fromLocalFile(m_manager->backupDir()));
+    });
+    layout->addWidget(backups);
     layout->addLayout(buttons);
 
     connect(m_manager, &LibraryManager::librariesChanged, this, &LibraryDialog::refresh);
@@ -83,10 +108,17 @@ void LibraryDialog::refresh() {
         item->setText(ColName, lib->name());
         item->setText(ColStatus, Library::stateName(lib->state()));
         item->setText(ColPath, QDir::toNativeSeparators(lib->dbPath()));
+        item->setToolTip(ColPath, tr("Double-click to show in Explorer"));
+        if (!lib->root().isEmpty())
+            item->setText(ColCovers, tr("Everything on drive %1").arg(QDir::toNativeSeparators(lib->root())));
+        else if (lib == m_manager->localLibrary())
+            item->setText(ColCovers, tr("Files on this computer (not on a library drive)"));
+        else
+            item->setText(ColCovers, tr("Files on this computer (absolute paths)"));
         if (!lib->lastError().isEmpty())
             item->setToolTip(ColStatus, lib->lastError());
         if (lib->state() != Library::State::Online)
-            for (int c = 0; c < 4; ++c)
+            for (int c = 0; c < ColCount; ++c)
                 item->setForeground(c, Qt::gray);
         if (lib->id() == keep)
             m_tree->setCurrentItem(item);
@@ -167,6 +199,20 @@ void LibraryDialog::renameSelected() {
     m_manager->saveSettings();
     m_manager->reload();
     refresh();
+}
+
+void LibraryDialog::showSelectedInExplorer() {
+    Library* lib = selectedLibrary();
+    if (!lib)
+        return;
+    if (!QFileInfo::exists(lib->dbPath())) {
+        QMessageBox::information(
+            this, tr("Libraries"),
+            tr("The database file is not reachable right now (drive not connected?):\n%1")
+                .arg(QDir::toNativeSeparators(lib->dbPath())));
+        return;
+    }
+    platform::showInFileManager(lib->dbPath());
 }
 
 void LibraryDialog::retrySelected() {

@@ -1,0 +1,121 @@
+# AGENTS.md — guide for AI assistants working on Tag Navigator
+
+Read this first. It tells you what the project is, how to set up a new computer, how to build and
+test, and the design rules that must not be broken.
+
+## What this is
+
+Tag Navigator: a Windows desktop app (C++17, Qt 6 Widgets, SQLite via Qt SQL) to find files by tags.
+The user tags files, then filters by one or more tags (AND / OR) and opens the file. Personal side
+project, may be shared later. Owner: Denny (GitHub: sc2liao).
+
+Status: v0.1 skeleton. At the time of writing it had **never been compiled** (written without a Qt
+toolchain; only the SQL was checked with SQLite). Expect small compile errors on the first real
+build; fixing them is the first job. Check the latest GitHub Actions run before assuming anything.
+
+## Set up a new Windows computer
+
+Pick ONE route.
+
+**A. Only use GitHub's build (nothing to install).**
+Push to `main`; `.github/workflows/build.yml` builds on `windows-latest` with Qt 6.8 (MSVC kit,
+Ninja, `ilammy/msvc-dev-cmd`), runs the tests, and uploads artifact `TagNavigator-windows`
+(zip with the Qt runtime). Tag `v*` also publishes a release.
+
+**B. Local build with MinGW (simplest local setup).**
+1. Install Qt with the Qt Online Installer (free Qt account). Tick: Qt 6.x → *MinGW 64-bit*; Developer
+   and Designer Tools → *MinGW 64-bit compiler*, *CMake*, *Ninja* (Qt Creator optional).
+2. From the repo root in PowerShell:
+   `powershell -ExecutionPolicy Bypass -File build_local.ps1`
+   It auto-finds everything under `C:\Qt` (override with `$env:QT_ROOT`), configures, builds,
+   runs tests, and bundles `dist\TagNavigator\TagNavigator.exe` with `windeployqt`.
+3. Or open `CMakeLists.txt` in Qt Creator, choose the *Desktop Qt 6.x MinGW 64-bit* kit, Build/Run.
+
+**C. Linux / macOS (core library + tests only, for AI sandboxes).**
+The code under `src/core` has Windows-only parts behind `#ifdef Q_OS_WIN` with neutral fallbacks,
+so the unit tests run anywhere Qt 6 is installed. Debian/Ubuntu:
+`sudo apt install cmake ninja-build g++ qt6-base-dev libqt6sql6-sqlite`
+then `cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure`.
+(The GUI target also builds if Qt Widgets dev files are present, but it cannot be run headless.)
+
+Required packages in short: Qt 6.5+ (Core, Gui, Widgets, Sql with the SQLite driver, Test),
+CMake 3.21+, a C++17 compiler (MinGW 13 or MSVC 2022+), Ninja recommended. No other dependencies.
+`pip`/`npm` are not used.
+
+## Build and test commands
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=<Qt kit dir>
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure      # test_librarydb (QtTest, GUI-less)
+```
+Targets: `tagnav_core` (static lib, no widgets), `TagNavigator` (the app), `test_librarydb`.
+
+## Code map
+
+```
+src/core/LibraryDb.*       ONE SQLite file, synchronous, NOT thread safe. Schema, tag/query, relink, JSON export.
+src/core/Library.*         UI-thread handle + LibraryWorker on its own QThread. State Online/Offline/Disabled.
+src/core/LibraryManager.*  All libraries: routing by path, merged results/tags, USB detection, QSettings, backups.
+src/core/DriveWatcher.*    WM_DEVICECHANGE (debounced) + 5 s poll.
+src/core/platform.*        Win32: volume serial, NTFS file id, show in Explorer. Neutral stubs elsewhere.
+src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation) + "Open with" dialog.
+                           Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
+src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel, PreviewPane, TagPickDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder).
+tests/test_librarydb.cpp   Database-layer tests.
+build_local.ps1            One-step local MinGW build.
+```
+
+## Design rules (do not break these)
+
+1. **Libraries are independent.** One SQLite file per library (a local one per computer, one per USB
+   drive at `<drive>\.tagnav\tags.db`). Never use SQLite `ATTACH` to join them; results are queried per
+   library and merged in C++ (`LibraryManager`). A vanished drive must only remove its own rows.
+2. **One thread per library.** All DB work runs in that library's `LibraryWorker`. The UI thread never
+   touches SQLite. A `QSqlDatabase` connection is only used on the thread that opened it.
+3. **Errors never crash on drive removal.** Every DB call checks for failure; storage errors
+   (`SQLITE_IOERR/CANTOPEN/CORRUPT/NOTADB/READONLY/FULL`, or the file vanishing) set `ioError()` and
+   the library goes Offline. Offline libraries' rows are removed from the display immediately.
+4. **Paths.** USB-style library (db inside a `.tagnav` folder): paths stored *relative to the drive
+   root*, never the drive letter; the drive is recognised by volume serial number. Other libraries:
+   absolute paths. Use forward slashes and `QDir::cleanPath` internally; `rel_path` is `COLLATE NOCASE`.
+5. **Only tagged files are stored.** A file with no tags is deleted from the library; unused tags too.
+6. **USB-safe SQLite settings:** `journal_mode=DELETE` (not WAL), `synchronous=FULL`, short
+   transactions, `foreign_keys=ON`.
+7. **Never modify a foreign SQLite file.** `open(create=false)` requires the `meta` row `app='tagnav'`.
+8. **Tag names are case-insensitive** (`COLLATE NOCASE`); they are matched by name across libraries.
+9. **Schema changes** need a bump of `LibraryDb::kSchemaVersion` and a migration in `ensureSchema`;
+   an older app must refuse a newer database.
+10. `src/core` must stay free of Qt Widgets so it can be unit tested without a GUI.
+
+## Conventions
+
+- C++17, namespace `tagnav`, Qt style, 4-space indent, `QStringLiteral` for literals.
+- Error convention in `LibraryDb`: functions taking `QString* err` set it to a **non-empty** text on
+  failure; callers treat a non-empty `err` as failure. `-1` is the failure value for count-returning functions.
+- Cross-thread signals use new-style (pointer-to-member) connections only.
+- UI strings go through `tr()`.
+- Add or update tests in `tests/test_librarydb.cpp` for any change in `LibraryDb`.
+
+## Known limits / next steps
+
+- Edits made while a library is offline are refused with a message, not queued.
+- No JSON import: the only JSON is the automatic backup of local libraries (`%APPDATA%/TagNavigator/backups`),
+  a readable copy for manual recovery. USB libraries need none (the db travels with the drive).
+- Preview supports images only (next: PDF via `QPdfView`, text, video via `QMediaPlayer`).
+- Image preview and `GetVolumeInformation` run on the UI thread.
+- Browse-tab file operations run the shell's IFileOperation on the UI thread (the shell shows its own
+  progress window; the main window does not repaint during a long cross-drive move).
+- Changes made outside the app (Explorer, or Explorer's Ctrl+Z undo) do not update tags; use
+  *Check files* / *Re-link missing files*.
+- Undo (Ctrl+Z, `MainWindow::undo`) covers file operations and tag edits made in this app, newest first,
+  up to 30 steps, for this session only. No redo. Permanent delete cannot be undone.
+- If filename search becomes slow at scale, add SQLite FTS5 (needs a schema version bump).
+
+## Environment notes for AI tools
+
+- Some AI tools cannot write into `.github/` (protected path). The workflow file lives at
+  `.github/workflows/build.yml`; if you cannot edit it, put the proposed content in another file and
+  ask the user to copy it.
+- Do not commit `*.db` files or build output (`.gitignore` covers them).
+- The user's GitHub repo is private: `sc2liao/tag-file-navigator`.

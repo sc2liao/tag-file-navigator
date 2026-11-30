@@ -437,6 +437,146 @@ void LibraryManager::removeFiles(const QList<FileRecord>& rows) {
             lib->removeFiles(it.value());
 }
 
+void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, bool copied) {
+    QList<QPair<QString, QString>> moves;
+    for (const auto& m : movesIn)
+        moves.append({QDir::cleanPath(m.first), QDir::cleanPath(m.second)});
+    if (moves.isEmpty())
+        return;
+
+    QHash<Library*, QList<QPair<qint64, QString>>> relocations;  // same library: keep the row
+    QHash<QString, QStringList> adds;                             // tag list -> new paths
+    QHash<QString, QStringList> addTags;                          // tag list key -> tags
+    QList<FileRecord> removals;                                   // moved to another library
+    QStringList unavailable;                                      // target libraries offline
+
+    for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
+        Library* src = findById(it.key());
+        if (!src || src->state() != Library::State::Online)
+            continue;
+        for (const FileRecord& r : it.value()) {
+            const QString path = QDir::cleanPath(r.absPath);
+            int best = -1;  // longest matching old path wins (folder merges post children too)
+            for (int i = 0; i < moves.size(); ++i)
+                if (pathUnder(path, moves[i].first) &&
+                    (best < 0 || moves[i].first.size() > moves[best].first.size()))
+                    best = i;
+            if (best < 0)
+                continue;
+            const QString newPath =
+                QDir::cleanPath(moves[best].second + path.mid(moves[best].first.size()));
+            Library* dst = libraryForPath(newPath);
+            if (!copied && dst == src) {
+                relocations[src].append({r.id, newPath});
+                continue;
+            }
+            if (!usable(dst)) {
+                // Keep the old row (it shows as missing) rather than losing the tags.
+                if (dst && !unavailable.contains(dst->name()))
+                    unavailable << dst->name();
+                continue;
+            }
+            const QString key = r.tags.join(QChar(31)).toLower();
+            adds[key] << newPath;
+            addTags.insert(key, r.tags);
+            if (!copied)
+                removals << r;
+        }
+    }
+
+    for (auto it = relocations.constBegin(); it != relocations.constEnd(); ++it)
+        it.key()->relocate(it.value());
+
+    for (auto it = adds.constBegin(); it != adds.constEnd(); ++it)
+        tagFiles(it.value(), addTags.value(it.key()), nullptr);
+    if (!removals.isEmpty())
+        removeFiles(removals);
+    if (!unavailable.isEmpty())
+        emit message(tr("Some tags were not moved, library not available: %1")
+                         .arg(unavailable.join(QStringLiteral(", "))));
+}
+
+void LibraryManager::pathsDeleted(const QStringList& pathsIn) {
+    QStringList paths;
+    for (const QString& p : pathsIn)
+        paths << QDir::cleanPath(p);
+    if (paths.isEmpty())
+        return;
+    QList<FileRecord> gone;
+    for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
+        for (const FileRecord& r : it.value()) {
+            const QString path = QDir::cleanPath(r.absPath);
+            for (const QString& p : std::as_const(paths)) {
+                if (pathUnder(path, p)) {
+                    gone << r;
+                    break;
+                }
+            }
+        }
+    }
+    if (!gone.isEmpty())
+        removeFiles(gone);
+}
+
+void LibraryManager::restoreTags(const QList<QPair<QString, QStringList>>& pathTags) {
+    QHash<QString, QStringList> paths;  // tag list key -> files
+    QHash<QString, QStringList> tags;   // tag list key -> tags
+    for (const auto& pt : pathTags) {
+        if (pt.second.isEmpty())
+            continue;
+        const QString key = pt.second.join(QChar(31)).toLower();
+        paths[key] << pt.first;
+        tags.insert(key, pt.second);
+    }
+    QStringList errors;
+    for (auto it = paths.constBegin(); it != paths.constEnd(); ++it) {
+        QString err;
+        if (!tagFiles(it.value(), tags.value(it.key()), &err) && !errors.contains(err))
+            errors << err;
+    }
+    if (!errors.isEmpty())
+        emit message(errors.join(QStringLiteral("; ")));
+}
+
+void LibraryManager::removeTagsByPath(const QList<QPair<QString, QStringList>>& pathTags) {
+    QHash<QString, const FileRecord*> byPath;
+    for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it)
+        for (const FileRecord& r : it.value())
+            byPath.insert(QDir::cleanPath(r.absPath).toLower(), &r);
+
+    QHash<QString, QList<FileRecord>> rows;  // tag list key -> records
+    QHash<QString, QStringList> tags;
+    for (const auto& pt : pathTags) {
+        const FileRecord* r = byPath.value(QDir::cleanPath(pt.first).toLower(), nullptr);
+        if (!r || pt.second.isEmpty())
+            continue;
+        const QString key = pt.second.join(QChar(31)).toLower();
+        rows[key] << *r;
+        tags.insert(key, pt.second);
+    }
+    for (auto it = rows.constBegin(); it != rows.constEnd(); ++it)
+        untag(it.value(), tags.value(it.key()));
+}
+
+QList<QPair<QString, QStringList>> LibraryManager::tagsUnder(const QStringList& pathsIn) const {
+    QList<QPair<QString, QStringList>> out;
+    QStringList paths;
+    for (const QString& p : pathsIn)
+        paths << QDir::cleanPath(p);
+    for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
+        for (const FileRecord& r : it.value()) {
+            const QString path = QDir::cleanPath(r.absPath);
+            for (const QString& p : std::as_const(paths)) {
+                if (pathUnder(path, p)) {
+                    out.append({path, r.tags});
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
 void LibraryManager::checkAll() {
     for (Library* lib : std::as_const(m_libs))
         if (lib->state() == Library::State::Online)
@@ -453,20 +593,6 @@ QString LibraryManager::safeFileName(const QString& s) {
     QString out = s;
     out.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_-]")), QStringLiteral("_"));
     return out.isEmpty() ? QStringLiteral("library") : out;
-}
-
-void LibraryManager::exportAll(const QString& dir) {
-    for (Library* lib : std::as_const(m_libs)) {
-        if (lib->state() != Library::State::Online)
-            continue;
-        lib->exportJson(dir + QLatin1Char('/') + safeFileName(lib->name()) + QStringLiteral(".tags.json"),
-                        false);
-    }
-}
-
-void LibraryManager::importInto(Library* lib, const QString& file) {
-    if (usable(lib))
-        lib->importJson(file);
 }
 
 void LibraryManager::writeBackups() {

@@ -56,12 +56,26 @@ public:
     void untag(const QList<FileRecord>& rows, const QStringList& tags);
     void removeFiles(const QList<FileRecord>& rows);
 
+    // Files or folders were moved, renamed (copied=false) or copied (copied=true)
+    // on disk: make the tags follow. Each pair is (old path, new path); a folder
+    // pair covers every tagged file below it. A file that lands under another
+    // library's root moves to that library.
+    void pathsMoved(const QList<QPair<QString, QString>>& moves, bool copied);
+    // Files or folders were deleted on disk: drop the tags of everything below them.
+    void pathsDeleted(const QStringList& paths);
+
+    // Undo helpers, by file path: add back / take off the given tags of each file.
+    void restoreTags(const QList<QPair<QString, QStringList>>& pathTags);
+    void removeTagsByPath(const QList<QPair<QString, QStringList>>& pathTags);
+    // Tags of every tagged file at or below the given paths (for undo snapshots).
+    QList<QPair<QString, QStringList>> tagsUnder(const QStringList& paths) const;
+
     void checkAll();
     void relinkAll(const QStringList& dirs);
-    void exportAll(const QString& dir);
-    void importInto(Library* lib, const QString& file);
 
     void saveSettings();
+    // Folder holding the automatic JSON backups of the local libraries.
+    QString backupDir() const { return m_backupDir; }
 
 signals:
     void librariesChanged();
