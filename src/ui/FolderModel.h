@@ -68,10 +68,19 @@ private:
     static QStringList pathsIn(const QMimeData* data);
     QIcon iconFor(const Entry& entry) const;
     QStringList tagsOf(const Entry& entry) const;
+    // Folders get no tags; their Tags cell summarises the tagged files below them.
+    struct DirSummary {
+        int files = 0;                     // tagged files below the folder
+        QList<QPair<QString, int>> tags;   // tag -> number of files, most used first
+    };
+    void rebuildDirSummaries();
+    QString summaryText(const DirSummary& s) const;
+    QString summaryTip(const DirSummary& s) const;
 
     QString m_folder;
     QList<Entry> m_entries;
     QHash<QString, FileRecord> m_tagged;
+    QHash<QString, DirSummary> m_dirSummaries;  // keyFor(child folder path) -> summary
     mutable QHash<QString, QIcon> m_icons;
     QFileIconProvider m_iconProvider;
 };

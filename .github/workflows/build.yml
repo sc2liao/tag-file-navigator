@@ -43,12 +43,15 @@ jobs:
           New-Item -ItemType Directory -Force dist/TagNavigator | Out-Null
           Copy-Item build/TagNavigator.exe dist/TagNavigator/
           windeployqt --release --no-translations dist/TagNavigator/TagNavigator.exe
-          Compress-Archive -Path dist/TagNavigator -DestinationPath TagNavigator-windows.zip
+          # Release zip: the program files sit directly in the zip (no extra folder level).
+          Compress-Archive -Path dist/TagNavigator/* -DestinationPath TagNavigator-windows.zip
 
+      # GitHub always wraps an artifact in its own zip, so upload the folder itself
+      # (not a zip) and the download opens straight to TagNavigator.exe + Qt files.
       - uses: actions/upload-artifact@v4
         with:
           name: TagNavigator-windows
-          path: TagNavigator-windows.zip
+          path: dist/TagNavigator/
 
       - name: Publish release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
