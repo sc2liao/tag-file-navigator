@@ -57,8 +57,16 @@ Library* LibraryManager::createLibrary(const QString& id, const QString& name, c
     connect(lib, &Library::tagsLoaded, this, &LibraryManager::onTagsLoaded);
     connect(lib, &Library::dataChanged, this, &LibraryManager::onDataChanged);
     connect(lib, &Library::message, this, &LibraryManager::message);
+    connect(lib, &Library::busyChanged, this, [this] { emit busyChanged(isBusy()); });
     m_libs.append(lib);
     return lib;
+}
+
+bool LibraryManager::isBusy() const {
+    for (const Library* lib : m_libs)
+        if (lib->isBusy())
+            return true;
+    return false;
 }
 
 void LibraryManager::load() {
@@ -171,6 +179,7 @@ void LibraryManager::removeLibrary(Library* lib) {
     emitTags();
     emitAll();
     emit librariesChanged();
+    emit busyChanged(isBusy());
 }
 
 Library* LibraryManager::libraryForPath(const QString& absPath) const {
