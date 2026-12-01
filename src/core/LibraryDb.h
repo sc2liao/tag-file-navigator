@@ -62,16 +62,34 @@ public:
     // Returns the number of rows moved, or -1 on error.
     int relocate(const QList<QPair<qint64, QString>>& moves, QString* err);
 
+    // Renames a tag. If `to` already exists (case-insensitive, other spelling) the
+    // two are merged: files keep one tag `to`. A case-only change just respells it.
+    // Returns the number of files that had `from` (0 if this library does not
+    // have the tag), or -1 on error.
+    int renameTag(const QString& from, const QString& to, QString* err);
+    // Removes the tag from every file (files left without tags are dropped).
+    // Returns the number of files that had it, or -1 on error.
+    int deleteTag(const QString& name, QString* err);
+
     QList<TagInfo> allTags(QString* err);
     QList<FileRecord> query(const QueryParams& params, QString* err);
 
     // Re-checks every tracked file: sets the missing flag, refreshes size/mtime.
-    // Returns the number of missing files, or -1 on error.
-    int checkFiles(QString* err);
+    // Returns the number of missing files, or -1 on error. changedRows (optional)
+    // receives the number of rows that were updated.
+    int checkFiles(QString* err, int* changedRows = nullptr);
     // Looks for missing files below `searchDirs` (default: library root) and
     // re-links them: same NTFS file ID, or same name + size + mtime (+-2 s).
     // Returns the number re-linked, or -1 on error.
     int relinkMissing(const QStringList& searchDirs, QString* err);
+    // Finds missing files again without asking where to look (run automatically):
+    //  1. NTFS file ID: Windows finds the file wherever it went on the same drive.
+    //  2. The nearest still existing folder of its old location (subfolders too,
+    //     capped): same file ID, same name + size + mtime, or - in the old folder
+    //     itself - a single new file with the same size + mtime (a rename).
+    // searchFolders=false skips step 2 (cheap repeat runs).
+    // Returns the number re-linked, or -1 on error.
+    int autoRelink(QString* err, bool searchFolders = true);
 
     // Readable copy of all tags (used for the automatic backups).
     QJsonObject exportJson(const QString& displayName, QString* err);
@@ -90,6 +108,15 @@ private:
                     QString* err);
     bool cleanupOrphans(QString* err);
     QString keyFor(const QString& absPath);
+    qint64 tagId(const QString& name, QString* err);  // 0 = no such tag, -1 = error
+
+    struct Relink {
+        qint64 id;
+        QString rel;
+        qint64 size, mtime;
+        QString key;
+    };
+    bool applyRelinks(const QList<Relink>& relinks, QString* err);
 
     QString m_conn;
     QString m_path;

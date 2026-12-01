@@ -56,6 +56,8 @@ qt_add_executable(TagNavigator WIN32
     src/ui/TagPickDialog.cpp
     src/ui/LibraryDialog.h
     src/ui/LibraryDialog.cpp
+    src/ui/TagManagerDialog.h
+    src/ui/TagManagerDialog.cpp
 )
 target_link_libraries(TagNavigator PRIVATE tagnav_core Qt6::Widgets)
 

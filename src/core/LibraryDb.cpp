@@ -13,6 +13,8 @@
 #include <QUuid>
 #include <QVariant>
 
+#include <algorithm>
+
 namespace tagnav {
 
 namespace {
@@ -501,6 +503,131 @@ int LibraryDb::relocate(const QList<QPair<qint64, QString>>& moves, QString* err
 }
 
 // ---------------------------------------------------------------------------
+// tag management
+// ---------------------------------------------------------------------------
+
+qint64 LibraryDb::tagId(const QString& name, QString* err) {
+    QSqlQuery q(db());
+    q.prepare(QStringLiteral("SELECT id FROM tags WHERE name=?"));
+    q.addBindValue(name);
+    if (!q.exec()) {
+        fail(q, err);
+        return -1;
+    }
+    return q.next() ? q.value(0).toLongLong() : 0;
+}
+
+int LibraryDb::renameTag(const QString& fromIn, const QString& toIn, QString* err) {
+    const QString from = fromIn.simplified();
+    const QStringList toList = normalizeTags({toIn});
+    if (from.isEmpty() || toList.isEmpty()) {
+        setErr(err, QStringLiteral("Tag name is empty."));
+        return -1;
+    }
+    const QString to = toList.first();
+    QSqlDatabase d = db();
+    if (!d.transaction()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        return -1;
+    }
+    auto abort = [&](const QSqlQuery& q) {
+        fail(q, err);
+        d.rollback();
+        return -1;
+    };
+
+    const qint64 fromId = tagId(from, err);
+    if (fromId <= 0) {
+        d.rollback();
+        return fromId == 0 ? 0 : -1;  // not in this library: nothing to do
+    }
+    QSqlQuery cnt(d);
+    cnt.prepare(QStringLiteral("SELECT COUNT(*) FROM file_tags WHERE tag_id=?"));
+    cnt.addBindValue(fromId);
+    if (!cnt.exec() || !cnt.next())
+        return abort(cnt);
+    const int files = cnt.value(0).toInt();
+
+    const qint64 toId = tagId(to, err);
+    if (toId < 0) {
+        d.rollback();
+        return -1;
+    }
+    if (toId == 0 || toId == fromId) {
+        // New name, or the same tag spelled differently: just rename it.
+        QSqlQuery up(d);
+        up.prepare(QStringLiteral("UPDATE tags SET name=? WHERE id=?"));
+        up.addBindValue(to);
+        up.addBindValue(fromId);
+        if (!up.exec())
+            return abort(up);
+    } else {
+        // Merge into the existing tag, then drop the old one (its links cascade).
+        QSqlQuery move(d), drop(d);
+        move.prepare(QStringLiteral("INSERT OR IGNORE INTO file_tags(file_id, tag_id) "
+                                    "SELECT file_id, ? FROM file_tags WHERE tag_id=?"));
+        move.addBindValue(toId);
+        move.addBindValue(fromId);
+        if (!move.exec())
+            return abort(move);
+        drop.prepare(QStringLiteral("DELETE FROM tags WHERE id=?"));
+        drop.addBindValue(fromId);
+        if (!drop.exec())
+            return abort(drop);
+    }
+    if (!d.commit()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        d.rollback();
+        return -1;
+    }
+    return files;
+}
+
+int LibraryDb::deleteTag(const QString& nameIn, QString* err) {
+    const QString name = nameIn.simplified();
+    QSqlDatabase d = db();
+    if (!d.transaction()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        return -1;
+    }
+    const qint64 id = tagId(name, err);
+    if (id <= 0) {
+        d.rollback();
+        return id == 0 ? 0 : -1;
+    }
+    QSqlQuery cnt(d), drop(d);
+    cnt.prepare(QStringLiteral("SELECT COUNT(*) FROM file_tags WHERE tag_id=?"));
+    cnt.addBindValue(id);
+    if (!cnt.exec() || !cnt.next()) {
+        fail(cnt, err);
+        d.rollback();
+        return -1;
+    }
+    const int files = cnt.value(0).toInt();
+    drop.prepare(QStringLiteral("DELETE FROM tags WHERE id=?"));
+    drop.addBindValue(id);
+    if (!drop.exec()) {
+        fail(drop, err);
+        d.rollback();
+        return -1;
+    }
+    if (!cleanupOrphans(err)) {  // files left without any tag are not kept
+        d.rollback();
+        return -1;
+    }
+    if (!d.commit()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        d.rollback();
+        return -1;
+    }
+    return files;
+}
+
+// ---------------------------------------------------------------------------
 // reading
 // ---------------------------------------------------------------------------
 
@@ -521,6 +648,7 @@ QList<TagInfo> LibraryDb::allTags(QString* err) {
 QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
     QList<FileRecord> out;
     const QStringList tags = normalizeTags(p.tags);
+    const QStringList excluded = normalizeTags(p.excludeTags);
     const QString nameFilter = p.nameFilter.trimmed();
 
     QString sql = QStringLiteral(
@@ -537,6 +665,12 @@ QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
                    ? QStringLiteral(" GROUP BY ft.file_id HAVING COUNT(DISTINCT t.id) = ?)")
                    : QStringLiteral(")");
     }
+    if (!excluded.isEmpty()) {
+        const QStringList marks(excluded.size(), QStringLiteral("?"));
+        sql += QStringLiteral(" AND f.id NOT IN (SELECT ft.file_id FROM file_tags ft "
+                              "JOIN tags t ON t.id = ft.tag_id WHERE t.name IN (%1))")
+                   .arg(marks.join(QLatin1Char(',')));
+    }
     if (!nameFilter.isEmpty())
         sql += QStringLiteral(" AND f.name LIKE ? ESCAPE '\\'");
     sql += QStringLiteral(" ORDER BY f.name COLLATE NOCASE");
@@ -551,6 +685,8 @@ QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
         q.addBindValue(t);
     if (!tags.isEmpty() && p.mode == MatchMode::All)
         q.addBindValue(static_cast<int>(tags.size()));
+    for (const QString& t : excluded)
+        q.addBindValue(t);
     if (!nameFilter.isEmpty())
         q.addBindValue(QStringLiteral("%") + escapeLike(nameFilter) + QStringLiteral("%"));
 
@@ -580,7 +716,9 @@ QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
 // missing files / relink
 // ---------------------------------------------------------------------------
 
-int LibraryDb::checkFiles(QString* err) {
+int LibraryDb::checkFiles(QString* err, int* changedRows) {
+    if (changedRows)
+        *changedRows = 0;
     struct Row {
         qint64 id;
         bool wasMissing;
@@ -623,6 +761,8 @@ int LibraryDb::checkFiles(QString* err) {
         const bool changed = (!r.exists != r.wasMissing) || r.newSize != r.size || r.newMtime != r.mtime;
         if (!changed)
             continue;
+        if (changedRows)
+            ++*changedRows;
         up.addBindValue(r.exists ? 0 : 1);
         up.addBindValue(r.newSize);
         up.addBindValue(r.newMtime);
@@ -679,13 +819,7 @@ int LibraryDb::relinkMissing(const QStringList& searchDirsIn, QString* err) {
     for (int i = 0; i < miss.size(); ++i)
         bySize[miss[i].size].append(i);
 
-    struct Match {
-        qint64 id;
-        QString abs, rel;
-        qint64 size, mtime;
-        QString key;
-    };
-    QList<Match> matches;
+    QList<Relink> matches;
     for (const QString& dir : dirs) {
         QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
         while (it.hasNext()) {
@@ -722,24 +856,27 @@ int LibraryDb::relinkMissing(const QStringList& searchDirsIn, QString* err) {
                     continue;
                 m.claimed = true;
                 tracked.insert(rel.toLower());
-                matches.append({m.id, path, rel, fi.size(), mt, key});
+                matches.append({m.id, rel, fi.size(), mt, key});
                 break;
             }
         }
     }
     if (matches.isEmpty())
         return 0;
+    return applyRelinks(matches, err) ? static_cast<int>(matches.size()) : -1;
+}
 
+bool LibraryDb::applyRelinks(const QList<Relink>& relinks, QString* err) {
     QSqlDatabase d = db();
     if (!d.transaction()) {
         noteError(d.lastError());
         setErr(err, d.lastError().text());
-        return -1;
+        return false;
     }
     QSqlQuery up(d);
     up.prepare(QStringLiteral("UPDATE files SET rel_path=?, name=?, size=?, mtime=?, "
                               "file_key=COALESCE(?, file_key), missing=0 WHERE id=?"));
-    for (const Match& m : matches) {
+    for (const Relink& m : relinks) {
         up.addBindValue(m.rel);
         up.addBindValue(QFileInfo(m.rel).fileName());
         up.addBindValue(m.size);
@@ -749,16 +886,209 @@ int LibraryDb::relinkMissing(const QStringList& searchDirsIn, QString* err) {
         if (!up.exec()) {
             fail(up, err);
             d.rollback();
-            return -1;
+            return false;
         }
     }
     if (!d.commit()) {
         noteError(d.lastError());
         setErr(err, d.lastError().text());
         d.rollback();
-        return -1;
+        return false;
     }
-    return static_cast<int>(matches.size());
+    return true;
+}
+
+int LibraryDb::autoRelink(QString* err, bool searchFolders) {
+    struct Miss {
+        qint64 id;
+        QString rel, name, key, oldDir;  // oldDir: absolute parent folder, lower case
+        qint64 size, mtime;
+        bool claimed = false;
+        QList<int> renameCands;  // indexes into `files` (same folder, size, mtime)
+    };
+    QList<Miss> miss;
+    QSet<QString> tracked;  // lower-case rel paths already in the library
+    {
+        QSqlQuery q(db());
+        if (!q.exec(QStringLiteral("SELECT id, rel_path, name, size, mtime, file_key, missing FROM files"))) {
+            fail(q, err);
+            return -1;
+        }
+        while (q.next()) {
+            const QString rel = q.value(1).toString();
+            tracked.insert(rel.toLower());
+            if (q.value(6).toInt() == 0)
+                continue;
+            Miss m;
+            m.id = q.value(0).toLongLong();
+            m.rel = rel;
+            m.name = q.value(2).toString();
+            m.size = q.value(3).toLongLong();
+            m.mtime = q.value(4).toLongLong();
+            m.key = q.value(5).toString();
+            m.oldDir = QFileInfo(toAbs(rel)).absolutePath().toLower();
+            miss.append(m);
+        }
+    }
+    if (miss.isEmpty())
+        return 0;
+
+    QList<Relink> found;
+    auto claim = [&](Miss& m, const QString& abs, const QString& rel, const QFileInfo& fi,
+                     const QString& key) {
+        m.claimed = true;
+        tracked.insert(rel.toLower());
+        found.append({m.id, rel, fi.size(), fi.lastModified().toSecsSinceEpoch(),
+                      key.isEmpty() ? m.key : key});
+        Q_UNUSED(abs);
+    };
+
+    // 1. Ask Windows where the file with this NTFS file ID is now.
+    QHash<QString, QString> volumes;
+    bool volumesLoaded = false;
+    for (Miss& m : miss) {
+        if (m.key.isEmpty())
+            continue;
+        if (!volumesLoaded) {
+            volumes = platform::localVolumes();
+            volumesLoaded = true;
+        }
+        const QString abs = QDir::cleanPath(platform::pathForFileKey(m.key, volumes));
+        if (abs.isEmpty() || abs == QLatin1String(".") ||
+            abs.contains(QLatin1String("/$Recycle.Bin/"), Qt::CaseInsensitive))
+            continue;  // gone, or deleted to the Recycle Bin
+        const QFileInfo fi(abs);
+        const QString rel = toRel(abs);
+        if (!fi.isFile() || rel.isEmpty() || tracked.contains(rel.toLower()))
+            continue;
+        claim(m, abs, rel, fi, m.key);
+    }
+
+    // 2. Look around the old location: the nearest folder that still exists.
+    QStringList dirs;
+    for (const Miss& m : std::as_const(miss)) {
+        if (m.claimed || !searchFolders)
+            continue;
+        QString dir = QFileInfo(toAbs(m.rel)).absolutePath();
+        while (!QFileInfo(dir).isDir()) {
+            const QString up = QFileInfo(dir).absolutePath();
+            if (up == dir)
+                break;
+            dir = up;
+        }
+        if (!QFileInfo(dir).isDir())
+            continue;
+        // Never scan a whole drive automatically for the per-computer library
+        // (drive libraries may: their root is the drive and the scan is capped).
+        if (m_root.isEmpty() && QDir(dir).isRoot())
+            continue;
+        if (!m_root.isEmpty() && !pathUnder(dir, m_root))
+            continue;
+        dirs << QDir::cleanPath(dir);
+    }
+    // Drop folders that lie inside another folder of the list.
+    std::sort(dirs.begin(), dirs.end(),
+              [](const QString& a, const QString& b) { return a.size() < b.size(); });
+    QStringList roots;
+    for (const QString& d : std::as_const(dirs)) {
+        bool inside = false;
+        for (const QString& r : std::as_const(roots))
+            if (pathUnder(d, r)) {
+                inside = true;
+                break;
+            }
+        if (!inside)
+            roots << d;
+    }
+
+    if (!roots.isEmpty()) {
+        QHash<qint64, QList<int>> bySize;
+        for (int i = 0; i < miss.size(); ++i)
+            if (!miss[i].claimed)
+                bySize[miss[i].size].append(i);
+
+        struct Cand {
+            QString abs, rel;
+            QFileInfo fi;
+            bool taken = false;
+        };
+        QList<Cand> files;  // possible renames, checked after the scan
+        constexpr int kMaxScan = 50000;  // keep automatic runs cheap
+        int scanned = 0;
+        for (const QString& dir : std::as_const(roots)) {
+            QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+            while (it.hasNext() && scanned < kMaxScan) {
+                const QString path = it.next();
+                ++scanned;
+                if (path.contains(QLatin1String("/.tagnav/"), Qt::CaseInsensitive))
+                    continue;
+                const QFileInfo fi = it.fileInfo();
+                const auto cand = bySize.constFind(fi.size());
+                if (cand == bySize.constEnd())
+                    continue;
+                const QString rel = toRel(path);
+                if (rel.isEmpty() || tracked.contains(rel.toLower()))
+                    continue;
+                const qint64 mt = fi.lastModified().toSecsSinceEpoch();
+                const QString parent = fi.absolutePath().toLower();
+                QString key;
+                bool keyLoaded = false;
+                bool matched = false;
+                for (int idx : cand.value()) {
+                    Miss& m = miss[idx];
+                    if (m.claimed)
+                        continue;
+                    bool ok = false;
+                    if (!m.key.isEmpty()) {
+                        if (!keyLoaded) {
+                            key = keyFor(path);
+                            keyLoaded = true;
+                        }
+                        ok = !key.isEmpty() && key == m.key;
+                    }
+                    if (!ok)
+                        ok = fi.fileName().compare(m.name, Qt::CaseInsensitive) == 0 &&
+                             qAbs(mt - m.mtime) <= 2;  // FAT stores time in 2 s steps
+                    if (ok) {
+                        claim(m, path, rel, fi, key);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched)
+                    continue;
+                // Same folder, same size and time, other name: probably renamed.
+                for (int idx : cand.value()) {
+                    Miss& m = miss[idx];
+                    if (!m.claimed && m.oldDir == parent && qAbs(mt - m.mtime) <= 2) {
+                        if (files.isEmpty() || files.last().abs != path)
+                            files.append({path, rel, fi});
+                        m.renameCands << static_cast<int>(files.size() - 1);
+                    }
+                }
+            }
+        }
+        // Accept a rename only when it is unambiguous on both sides.
+        QHash<int, int> usage;  // candidate file -> number of missing files wanting it
+        for (const Miss& m : std::as_const(miss))
+            if (!m.claimed)
+                for (int c : m.renameCands)
+                    ++usage[c];
+        for (Miss& m : miss) {
+            if (m.claimed || m.renameCands.size() != 1)
+                continue;
+            const int c = m.renameCands.first();
+            Cand& f = files[c];
+            if (f.taken || usage.value(c) != 1 || tracked.contains(f.rel.toLower()))
+                continue;
+            f.taken = true;
+            claim(m, f.abs, f.rel, f.fi, keyFor(f.abs));
+        }
+    }
+
+    if (found.isEmpty())
+        return 0;
+    return applyRelinks(found, err) ? static_cast<int>(found.size()) : -1;
 }
 
 // ---------------------------------------------------------------------------
