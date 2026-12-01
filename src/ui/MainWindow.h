@@ -98,6 +98,14 @@ private:
     void updateUndoAction();
     QList<FileRecord> selectedRecords() const;        // of the visible tab
     QList<FileRecord> selectedTaggedRecords() const;  // of the "Tagged files" tab
+    // Selected files and folders of the visible tab (Tagged files tab: files only).
+    void splitSelection(QStringList* files, QStringList* dirs) const;
+    // Selected files plus every tagged file below the selected folders.
+    QList<FileRecord> selectedRecordsDeep(int* folderCount = nullptr) const;
+    // All files below the folders (background thread, progress window with Cancel).
+    QStringList collectFiles(const QStringList& dirs, bool* cancelled);
+    bool expandFolders(QStringList* files, const QStringList& dirs);
+    void onBusyChanged(bool busy);
     void openRecord(const FileRecord& rec);
     void updateStatus();
 
@@ -111,6 +119,8 @@ private:
     QComboBox* m_mode;
     PreviewPane* m_preview;
     QLabel* m_libStatus;
+    QWidget* m_busyWidget = nullptr;  // "Saving tags..." indicator in the status bar
+    QTimer* m_busyTimer = nullptr;
     QTimer* m_nameTimer;
     QTabWidget* m_tabs = nullptr;
     FolderModel* m_folderModel = nullptr;

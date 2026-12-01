@@ -16,6 +16,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QDirIterator>
+#include <QEventLoop>
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -31,6 +32,8 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QProgressBar>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QSet>
 #include <QSettings>
@@ -39,9 +42,13 @@
 #include <QStyledItemDelegate>
 #include <QTableView>
 #include <QTabWidget>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <atomic>
+#include <limits>
 
 namespace tagnav {
 
@@ -196,6 +203,27 @@ void MainWindow::buildUi() {
     // --- status bar ---------------------------------------------------------
     m_libStatus = new QLabel(this);
     statusBar()->addPermanentWidget(m_libStatus);
+
+    m_busyWidget = new QWidget(this);
+    auto* busyLayout = new QHBoxLayout(m_busyWidget);
+    busyLayout->setContentsMargins(0, 0, 6, 0);
+    auto* busyBar = new QProgressBar(m_busyWidget);
+    busyBar->setRange(0, 0);  // moving "busy" animation
+    busyBar->setTextVisible(false);
+    busyBar->setFixedSize(90, 12);
+    busyLayout->addWidget(new QLabel(tr("Saving tags…"), m_busyWidget));
+    busyLayout->addWidget(busyBar);
+    m_busyWidget->setToolTip(tr("The program is still writing tags to the library. You can keep working."));
+    m_busyWidget->hide();
+    statusBar()->addPermanentWidget(m_busyWidget);
+    m_busyTimer = new QTimer(this);
+    m_busyTimer->setSingleShot(true);
+    m_busyTimer->setInterval(500);
+    connect(m_busyTimer, &QTimer::timeout, this, [this] {
+        if (m_manager->isBusy())
+            m_busyWidget->show();
+    });
+    connect(m_manager, &LibraryManager::busyChanged, this, &MainWindow::onBusyChanged);
 
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onSelectionChanged);
     const QSettings s(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
@@ -494,40 +522,29 @@ void MainWindow::addFolder() {
     if (dir.isEmpty())
         return;
     QStringList files;
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        const QString path = it.next();
-        if (!path.contains(QLatin1String("/.tagnav/"), Qt::CaseInsensitive))
-            files << path;
-    }
-    QApplication::restoreOverrideCursor();
-    if (files.isEmpty()) {
-        QMessageBox::information(this, tr("Add folder"), tr("The folder contains no files."));
+    if (expandFolders(&files, {QDir::cleanPath(dir)}))
+        tagPaths(files);
+}
+
+void MainWindow::tagSelected() {
+    QStringList files, dirs;
+    splitSelection(&files, &dirs);
+    if (files.isEmpty() && dirs.isEmpty()) {
+        statusBar()->showMessage(tr("Select one or more files or folders first."), 4000);
         return;
     }
-    if (files.size() > 2000 &&
-        QMessageBox::question(this, tr("Add folder"),
-                              tr("This will tag %1 files. Continue?").arg(files.size())) != QMessageBox::Yes)
+    // A folder is never tagged itself: every file inside it (and in its
+    // subfolders) gets the tags.
+    if (!expandFolders(&files, dirs))
         return;
     tagPaths(files);
 }
 
-void MainWindow::tagSelected() {
-    QStringList paths;
-    for (const FileRecord& r : selectedRecords())
-        paths << r.absPath;
-    if (paths.isEmpty()) {
-        statusBar()->showMessage(tr("Select one or more files first."), 4000);
-        return;
-    }
-    tagPaths(paths);
-}
-
 void MainWindow::untagSelected() {
-    const QList<FileRecord> sel = selectedRecords();
-    if (sel.isEmpty()) {
-        statusBar()->showMessage(tr("Select one or more files first."), 4000);
+    int folders = 0;
+    QList<FileRecord> sel = selectedRecordsDeep(&folders);
+    if (sel.isEmpty() && folders == 0) {
+        statusBar()->showMessage(tr("Select one or more files or folders first."), 4000);
         return;
     }
     QStringList present;
@@ -538,9 +555,13 @@ void MainWindow::untagSelected() {
     present.sort(Qt::CaseInsensitive);
     if (present.isEmpty()) {
         QMessageBox::information(this, tr("Remove tags"),
-                                 tr("The selected file(s) have no tags, so there is nothing to remove."));
+                                 folders ? tr("No file in the selected folder(s) or their subfolders "
+                                              "has tags, so there is nothing to remove.")
+                                         : tr("The selected file(s) have no tags, so there is "
+                                              "nothing to remove."));
         return;
     }
+    sel.removeIf([](const FileRecord& r) { return r.id == 0; });
 
     TagPickDialog dlg(tr("Remove tags"), tr("Remove the checked tags from %1 file(s):").arg(sel.size()),
                       present, false, this);
@@ -566,15 +587,19 @@ void MainWindow::untagSelected() {
 }
 
 void MainWindow::removeSelectedFromLibrary() {
-    QList<FileRecord> sel = selectedRecords();
-    if (sel.isEmpty()) {
-        statusBar()->showMessage(tr("Select one or more files first."), 4000);
+    int folders = 0;
+    QList<FileRecord> sel = selectedRecordsDeep(&folders);
+    if (sel.isEmpty() && folders == 0) {
+        statusBar()->showMessage(tr("Select one or more files or folders first."), 4000);
         return;
     }
     sel.removeIf([](const FileRecord& r) { return r.id == 0; });  // not in any library
     if (sel.isEmpty()) {
         QMessageBox::information(this, tr("Remove all tags"),
-                                 tr("The selected file(s) have no tags, so there is nothing to remove."));
+                                 folders ? tr("No file in the selected folder(s) or their subfolders "
+                                              "has tags, so there is nothing to remove.")
+                                         : tr("The selected file(s) have no tags, so there is "
+                                              "nothing to remove."));
         return;
     }
     // A file without tags is not kept in a library, so "remove all tags" and
@@ -598,6 +623,156 @@ bool MainWindow::anyTagged(const QList<FileRecord>& rows) const {
         if (r.id != 0 && !r.tags.isEmpty())
             return true;
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// folders: tag every file below a folder (folders themselves get no tags)
+// ---------------------------------------------------------------------------
+
+void MainWindow::splitSelection(QStringList* files, QStringList* dirs) const {
+    if (m_tabs && m_tabs->currentIndex() == 0) {
+        const QModelIndexList sel = m_folderView->selectionModel()->selectedRows();
+        for (const QModelIndex& idx : sel) {
+            const FolderModel::Entry& e = m_folderModel->entryAt(m_folderProxy->mapToSource(idx).row());
+            (e.isDir ? dirs : files)->append(QDir::cleanPath(e.absPath));
+        }
+        return;
+    }
+    for (const FileRecord& r : selectedTaggedRecords())
+        files->append(r.absPath);
+}
+
+QList<FileRecord> MainWindow::selectedRecordsDeep(int* folderCount) const {
+    QStringList files, dirs;
+    splitSelection(&files, &dirs);
+    if (folderCount)
+        *folderCount = static_cast<int>(dirs.size());
+    QList<FileRecord> out = selectedRecords();
+    if (dirs.isEmpty())
+        return out;
+    QSet<QString> seen;
+    for (const FileRecord& r : std::as_const(out))
+        seen.insert(FolderModel::keyFor(r.absPath));
+    const auto& tagged = m_folderModel->tagged();
+    for (auto it = tagged.constBegin(); it != tagged.constEnd(); ++it) {
+        if (seen.contains(it.key()))
+            continue;
+        const QString p = QDir::cleanPath(it.value().absPath);
+        for (const QString& dir : std::as_const(dirs)) {
+            if (pathIsUnder(p, dir)) {
+                out << it.value();
+                seen.insert(it.key());
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+QStringList MainWindow::collectFiles(const QStringList& dirs, bool* cancelled) {
+    *cancelled = false;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> done{false};
+    std::atomic<int> found{0};
+    QStringList files;
+
+    // Walk the folders on a helper thread so the window keeps painting.
+    // Hidden/system files, links and our own ".tagnav" folders are skipped.
+    QThread* worker = QThread::create([&] {
+        for (const QString& dir : dirs) {
+            QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+            while (!stop && it.hasNext()) {
+                const QString f = it.next();
+                if (f.contains(QLatin1String("/.tagnav/"), Qt::CaseInsensitive))
+                    continue;
+                files << f;
+                ++found;
+            }
+        }
+        done = true;
+    });
+
+    QProgressDialog dlg(tr("Looking for files…"), tr("Cancel"), 0, 0, this);
+    dlg.setWindowTitle(tr("Tag folder"));
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.setMinimumDuration(std::numeric_limits<int>::max());  // shown by hand below
+    dlg.setAutoClose(false);
+    dlg.setAutoReset(false);
+    dlg.hide();
+
+    QEventLoop loop;
+    QTimer poll;
+    poll.setInterval(100);
+    connect(&poll, &QTimer::timeout, &loop, [&] {
+        if (dlg.wasCanceled())
+            stop = true;
+        dlg.setLabelText(tr("Looking for files in the folder and its subfolders…\n%L1 file(s) found")
+                             .arg(found.load()));
+        if (done)
+            loop.quit();
+    });
+    QApplication::setOverrideCursor(Qt::BusyCursor);
+    worker->start();
+    poll.start();
+
+    // Small folders finish at once, without a window flashing up.
+    QTimer::singleShot(400, &loop, &QEventLoop::quit);
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    if (!done) {
+        dlg.show();
+        loop.exec();
+    }
+    poll.stop();
+    worker->wait();
+    delete worker;
+    QApplication::restoreOverrideCursor();
+
+    *cancelled = stop.load();
+    return files;
+}
+
+// Expands the folders of a selection into the files below them, with checks.
+// Returns false if the user cancelled or there is nothing to tag.
+bool MainWindow::expandFolders(QStringList* files, const QStringList& dirs) {
+    if (dirs.isEmpty())
+        return !files->isEmpty();
+    bool cancelled = false;
+    const QStringList inside = collectFiles(dirs, &cancelled);
+    if (cancelled) {
+        statusBar()->showMessage(tr("Cancelled, no tags were added."), 5000);
+        return false;
+    }
+    if (inside.isEmpty() && files->isEmpty()) {
+        QMessageBox::information(
+            this, tr("Add tags"),
+            tr("The selected folder(s) contain no files (they are empty or contain only empty "
+               "folders), so there is nothing to tag.\n\nFolders themselves do not get tags."));
+        return false;
+    }
+    if (inside.size() > 2000 &&
+        QMessageBox::question(this, tr("Add tags"),
+                              tr("This will tag %L1 files in the selected folder(s) and their "
+                                 "subfolders. Continue?")
+                                  .arg(inside.size())) != QMessageBox::Yes)
+        return false;
+    QSet<QString> seen;
+    for (const QString& f : std::as_const(*files))
+        seen.insert(FolderModel::keyFor(f));
+    for (const QString& f : inside)
+        if (!seen.contains(FolderModel::keyFor(f)))
+            files->append(f);
+    return true;
+}
+
+void MainWindow::onBusyChanged(bool busy) {
+    if (!busy) {
+        m_busyTimer->stop();
+        m_busyWidget->hide();
+        return;
+    }
+    // Short jobs (the regular checks every few seconds) do not flash the indicator.
+    if (!m_busyWidget->isVisible() && !m_busyTimer->isActive())
+        m_busyTimer->start();
 }
 
 // ---------------------------------------------------------------------------
@@ -655,25 +830,19 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
 }
 
 void MainWindow::dropEvent(QDropEvent* event) {
-    QStringList files;
+    QStringList files, dirs;
     for (const QUrl& url : event->mimeData()->urls()) {
         if (!url.isLocalFile())
             continue;
-        const QString path = url.toLocalFile();
-        if (QFileInfo(path).isDir()) {
-            QDirIterator it(path, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-            while (it.hasNext()) {
-                const QString f = it.next();
-                if (!f.contains(QLatin1String("/.tagnav/"), Qt::CaseInsensitive))
-                    files << f;
-            }
-        } else {
-            files << path;
-        }
+        const QString path = QDir::cleanPath(url.toLocalFile());
+        (QFileInfo(path).isDir() ? dirs : files) << path;
     }
     event->acceptProposedAction();
     // Let the drop finish before showing modal dialogs.
-    QTimer::singleShot(0, this, [this, files] { tagPaths(files); });
+    QTimer::singleShot(0, this, [this, files, dirs]() mutable {
+        if (expandFolders(&files, dirs))
+            tagPaths(files);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -874,12 +1043,20 @@ void MainWindow::showBrowseContextMenu(const QPoint& pos) {
     menu.addAction(m_actDelete);
     menu.addAction(m_actDeleteForever);
     menu.addSeparator();
-    menu.addAction(tr("Add tags…"), this, &MainWindow::tagSelected);
-    if (anyTagged(selectedRecords())) {
-        menu.addAction(tr("Remove tags…"), this, &MainWindow::untagSelected);
-        menu.addAction(tr("Remove all tags"), this, &MainWindow::removeSelectedFromLibrary);
+    int folders = 0;
+    const bool tagged = anyTagged(selectedRecordsDeep(&folders));
+    if (folders == 0)
+        menu.addAction(tr("Add tags…"), this, &MainWindow::tagSelected);
+    else
+        menu.addAction(tr("Add tags to all files inside…"), this, &MainWindow::tagSelected);
+    if (tagged) {
+        menu.addAction(folders ? tr("Remove tags from all files inside…") : tr("Remove tags…"),
+                       this, &MainWindow::untagSelected);
+        menu.addAction(folders ? tr("Remove all tags from all files inside") : tr("Remove all tags"),
+                       this, &MainWindow::removeSelectedFromLibrary);
     } else {
-        QAction* none = menu.addAction(tr("(No tags on the selection)"));
+        QAction* none = menu.addAction(folders ? tr("(No tagged files inside)")
+                                               : tr("(No tags on the selection)"));
         none->setEnabled(false);
     }
     menu.exec(m_folderView->viewport()->mapToGlobal(pos));

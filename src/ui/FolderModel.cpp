@@ -1,6 +1,11 @@
 #include "FolderModel.h"
 
+#include <QBrush>
+#include <algorithm>
 #include <QDateTime>
+#include <QFont>
+#include <QPalette>
+#include <QGuiApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QLocale>
@@ -42,6 +47,7 @@ bool FolderModel::setFolder(const QString& dirIn) {
     beginResetModel();
     m_folder = dir;
     m_entries = entries;
+    rebuildDirSummaries();
     endResetModel();
     return true;
 }
@@ -54,6 +60,7 @@ void FolderModel::refresh() {
 
 void FolderModel::setTagged(const QHash<QString, FileRecord>& tagged) {
     m_tagged = tagged;
+    rebuildDirSummaries();
     if (!m_entries.isEmpty())
         emit dataChanged(index(0, Tags), index(static_cast<int>(m_entries.size()) - 1, Tags));
 }
@@ -75,6 +82,64 @@ QStringList FolderModel::tagsOf(const Entry& entry) const {
         return QStringList();
     const auto it = m_tagged.constFind(keyFor(entry.absPath));
     return it != m_tagged.constEnd() ? it.value().tags : QStringList();
+}
+
+void FolderModel::rebuildDirSummaries() {
+    m_dirSummaries.clear();
+    if (m_folder.isEmpty())
+        return;
+    QString prefix = keyFor(m_folder);
+    if (!prefix.endsWith(QLatin1Char('/')))
+        prefix += QLatin1Char('/');
+
+    // One pass over all tagged files: each file below this folder counts for the
+    // child folder it sits in (directly or deeper).
+    QHash<QString, QHash<QString, QPair<QString, int>>> counts;  // child -> lower tag -> (tag, n)
+    for (auto it = m_tagged.constBegin(); it != m_tagged.constEnd(); ++it) {
+        const QString& key = it.key();
+        if (!key.startsWith(prefix))
+            continue;
+        const qsizetype slash = key.indexOf(QLatin1Char('/'), prefix.size());
+        if (slash < 0)
+            continue;  // a file directly in this folder, not below a child folder
+        const QString child = key.left(slash);
+        ++m_dirSummaries[child].files;
+        auto& tagCounts = counts[child];
+        for (const QString& t : it.value().tags) {
+            auto& slot = tagCounts[t.toLower()];
+            if (slot.first.isEmpty())
+                slot.first = t;
+            ++slot.second;
+        }
+    }
+    for (auto it = counts.constBegin(); it != counts.constEnd(); ++it) {
+        QList<QPair<QString, int>> list = it.value().values();
+        std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
+            if (a.second != b.second)
+                return a.second > b.second;
+            return a.first.compare(b.first, Qt::CaseInsensitive) < 0;
+        });
+        m_dirSummaries[it.key()].tags = list;
+    }
+}
+
+QString FolderModel::summaryText(const DirSummary& s) const {
+    constexpr int kShown = 4;
+    QStringList parts;
+    for (int i = 0; i < s.tags.size() && i < kShown; ++i)
+        parts << QStringLiteral("%1 (%2)").arg(s.tags.at(i).first).arg(s.tags.at(i).second);
+    QString text = parts.join(QStringLiteral(", "));
+    if (s.tags.size() > kShown)
+        text += tr(", +%1 more").arg(s.tags.size() - kShown);
+    return text;
+}
+
+QString FolderModel::summaryTip(const DirSummary& s) const {
+    QStringList lines;
+    lines << tr("Folders have no tags. Files inside (incl. subfolders) with tags: %1").arg(s.files);
+    for (const auto& t : s.tags)
+        lines << tr("  %1: %n file(s)", nullptr, t.second).arg(t.first);
+    return lines.join(QLatin1Char('\n'));
 }
 
 QIcon FolderModel::iconFor(const Entry& entry) const {
@@ -113,6 +178,10 @@ QVariant FolderModel::data(const QModelIndex& index, int role) const {
         case Name:
             return e.name;
         case Tags:
+            if (e.isDir) {
+                const auto it = m_dirSummaries.constFind(keyFor(e.absPath));
+                return it != m_dirSummaries.constEnd() ? summaryText(it.value()) : QString();
+            }
             return tagsOf(e).join(QStringLiteral(", "));
         case Size:
             return e.isDir ? QString() : QLocale().formattedDataSize(e.size);
@@ -149,7 +218,23 @@ QVariant FolderModel::data(const QModelIndex& index, int role) const {
         if (index.column() == Size)
             return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
         break;
+    case Qt::ForegroundRole:  // folder summaries are dimmed: they are not the folder's own tags
+        if (index.column() == Tags && e.isDir)
+            return QBrush(QGuiApplication::palette().color(QPalette::Disabled, QPalette::Text));
+        break;
+    case Qt::FontRole:
+        if (index.column() == Tags && e.isDir) {
+            QFont f;
+            f.setItalic(true);
+            return f;
+        }
+        break;
     case Qt::ToolTipRole:
+        if (index.column() == Tags && e.isDir) {
+            const auto it = m_dirSummaries.constFind(keyFor(e.absPath));
+            if (it != m_dirSummaries.constEnd())
+                return summaryTip(it.value());
+        }
         return QDir::toNativeSeparators(e.absPath);
     }
     return {};

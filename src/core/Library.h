@@ -72,6 +72,8 @@ public:
     bool isOpening() const { return m_opening; }
     QString lastError() const { return m_lastError; }
     QString volumeSerial() const { return m_serial; }
+    // True while jobs posted to the worker thread have not finished yet.
+    bool isBusy() const { return m_pending > 0; }
     static QString stateName(State s);
 
     void setName(const QString& name) { m_name = name; }
@@ -100,20 +102,37 @@ signals:
     void tagsLoaded(tagnav::Library* lib, QList<tagnav::TagInfo> tags);
     void dataChanged(tagnav::Library* lib);
     void message(QString text);
+    void busyChanged(tagnav::Library* lib, bool busy);
 
 private slots:
     void onOpened(bool ok, QString error);
     void onIoFailed(QString message);
 
 private:
+    // Runs f on the worker thread. Counts unfinished jobs so the UI can show that
+    // the library is still working (big tag edits can take a while).
     template <typename F>
     void post(F&& f) {
-        QMetaObject::invokeMethod(m_worker, std::forward<F>(f), Qt::QueuedConnection);
+        if (m_pending++ == 0)
+            emit busyChanged(this, true);
+        QMetaObject::invokeMethod(
+            m_worker,
+            [this, fn = std::forward<F>(f)]() mutable {
+                fn();
+                // Back on the UI thread. Dropped if this Library is already gone
+                // (its destructor stops the worker thread first).
+                QMetaObject::invokeMethod(this, [this] {
+                    if (--m_pending == 0)
+                        emit busyChanged(this, false);
+                }, Qt::QueuedConnection);
+            },
+            Qt::QueuedConnection);
     }
     void setState(State s);
 
     QString m_id, m_name, m_dbPath, m_serial, m_lastError;
     bool m_enabled;
+    int m_pending = 0;  // jobs posted to the worker and not finished (UI thread only)
     bool m_opening = false;
     bool m_broken = false;  // file exists but cannot be opened: do not retry in a loop
     State m_state;

@@ -76,6 +76,8 @@ public:
     void saveSettings();
     // Folder holding the automatic JSON backups of the local libraries.
     QString backupDir() const { return m_backupDir; }
+    // True while any library is still working on posted jobs.
+    bool isBusy() const;
 
 signals:
     void librariesChanged();
@@ -84,6 +86,7 @@ signals:
     // Every tagged file of every online library, unfiltered (for the folder browser).
     void allFilesChanged(const QList<tagnav::FileRecord>& rows);
     void message(const QString& text);
+    void busyChanged(bool busy);
 
 private slots:
     void onStateChanged();
