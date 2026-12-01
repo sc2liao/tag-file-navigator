@@ -1,5 +1,6 @@
 #include "Library.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -150,6 +151,68 @@ void LibraryWorker::relinkMissing(QStringList dirs) {
     }
     emit info(QStringLiteral("Re-linked %1 file(s)").arg(n));
     if (n > 0)
+        emit changed();
+}
+
+void LibraryWorker::renameTag(QString from, QString to) {
+    if (!guard())
+        return;
+    QString err;
+    const int n = m_db.renameTag(from, to, &err);
+    if (n < 0) {
+        fail(err);
+        return;
+    }
+    if (n > 0)
+        emit changed();
+}
+
+void LibraryWorker::deleteTag(QString name) {
+    if (!guard())
+        return;
+    QString err;
+    const int n = m_db.deleteTag(name, &err);
+    if (n < 0) {
+        fail(err);
+        return;
+    }
+    if (n > 0)
+        emit changed();
+}
+
+void LibraryWorker::autoMaintain(bool verbose) {
+    if (!guard())
+        return;
+    QString err;
+    int changedRows = 0;
+    const int missing = m_db.checkFiles(&err, &changedRows);
+    if (missing < 0) {
+        fail(err);
+        return;
+    }
+    int relinked = 0;
+    if (missing > 0) {
+        // The file-id lookup is instant and always runs. The folder search reads
+        // directories, so for files that are simply gone it is not repeated every
+        // time: only when the missing files changed, after 30 min, or on request.
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const bool search = verbose || changedRows > 0 || missing != m_lastSearchedMissing ||
+                            now - m_lastFolderSearch > 30 * 60 * 1000;
+        if (search) {
+            m_lastSearchedMissing = missing;
+            m_lastFolderSearch = now;
+        }
+        relinked = m_db.autoRelink(&err, search);
+        if (relinked < 0) {
+            fail(err);
+            return;
+        }
+    }
+    if (relinked > 0)
+        emit info(QStringLiteral("found %1 moved or renamed file(s) again, tags kept").arg(relinked));
+    if (verbose)
+        emit info(QStringLiteral("%1 file(s) missing").arg(missing - relinked));
+    if (changedRows > 0 || relinked > 0)
         emit changed();
 }
 
@@ -353,6 +416,18 @@ void Library::checkFiles() {
 
 void Library::relinkMissing(const QStringList& dirs) {
     post([w = m_worker, dirs] { w->relinkMissing(dirs); });
+}
+
+void Library::renameTag(const QString& from, const QString& to) {
+    post([w = m_worker, from, to] { w->renameTag(from, to); });
+}
+
+void Library::deleteTag(const QString& name) {
+    post([w = m_worker, name] { w->deleteTag(name); });
+}
+
+void Library::autoMaintain(bool verbose) {
+    post([w = m_worker, verbose] { w->autoMaintain(verbose); });
 }
 
 void Library::exportJson(const QString& file, bool silent) {

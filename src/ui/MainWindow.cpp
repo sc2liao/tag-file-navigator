@@ -4,12 +4,14 @@
 #include "FolderModel.h"
 #include "LibraryDialog.h"
 #include "PreviewPane.h"
+#include "TagManagerDialog.h"
 #include "TagPickDialog.h"
 #include "core/Library.h"
 #include "core/LibraryManager.h"
 #include "core/platform.h"
 
 #include <QAction>
+#include <QBrush>
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
@@ -22,6 +24,7 @@
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFont>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -164,6 +167,21 @@ void MainWindow::buildUi() {
     auto* tv = new QVBoxLayout(tagBox);
     tv->setContentsMargins(4, 4, 4, 4);
 
+    tv->addWidget(new QLabel(tr("<b>Saved searches</b>"), tagBox));
+    m_savedList = new QListWidget(tagBox);
+    m_savedList->setMaximumHeight(110);
+    m_savedList->setToolTip(tr("Click to run a saved search"));
+    tv->addWidget(m_savedList);
+    auto* savedButtons = new QHBoxLayout;
+    auto* saveSearch = new QPushButton(tr("Save current…"), tagBox);
+    saveSearch->setToolTip(tr("Save the ticked / excluded tags, AND/OR and the file name filter"));
+    auto* deleteSearch = new QPushButton(tr("Delete"), tagBox);
+    savedButtons->addWidget(saveSearch);
+    savedButtons->addWidget(deleteSearch);
+    tv->addLayout(savedButtons);
+    tv->addSpacing(6);
+    tv->addWidget(new QLabel(tr("<b>Tags</b>"), tagBox));
+
     m_mode = new QComboBox(tagBox);
     m_mode->addItem(tr("Match ALL checked tags (AND)"), static_cast<int>(MatchMode::All));
     m_mode->addItem(tr("Match ANY checked tag (OR)"), static_cast<int>(MatchMode::Any));
@@ -175,7 +193,15 @@ void MainWindow::buildUi() {
     tv->addWidget(m_tagSearch);
 
     m_tagList = new QListWidget(tagBox);
+    m_tagList->setContextMenuPolicy(Qt::CustomContextMenu);
     tv->addWidget(m_tagList, 1);
+
+    auto* tagHint = new QLabel(tr("Tick = must have. Right-click a tag to exclude it (NOT), "
+                                  "rename or delete it."),
+                               tagBox);
+    tagHint->setWordWrap(true);
+    tagHint->setStyleSheet(QStringLiteral("color: gray;"));
+    tv->addWidget(tagHint);
 
     auto* clear = new QPushButton(tr("Clear selection"), tagBox);
     tv->addWidget(clear);
@@ -188,8 +214,19 @@ void MainWindow::buildUi() {
 
     connect(m_mode, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::triggerQuery);
     connect(m_tagSearch, &QLineEdit::textChanged, this, &MainWindow::applyTagSearch);
-    connect(m_tagList, &QListWidget::itemChanged, this, &MainWindow::triggerQuery);
+    connect(m_tagList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
+        // Ticking an excluded tag turns it into a "must have" tag.
+        if (item->checkState() == Qt::Checked && item->data(Qt::UserRole + 2).toBool())
+            setTagExcluded(item, false);
+        triggerQuery();
+    });
+    connect(m_tagList, &QListWidget::customContextMenuRequested, this, &MainWindow::showTagListMenu);
     connect(clear, &QPushButton::clicked, this, &MainWindow::clearTagSelection);
+    connect(saveSearch, &QPushButton::clicked, this, &MainWindow::saveCurrentSearch);
+    connect(deleteSearch, &QPushButton::clicked, this, &MainWindow::deleteSavedSearch);
+    connect(m_savedList, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem* item) { applySavedSearch(m_savedList->row(item)); });
+    loadSavedSearches();
 
     // --- right dock: preview ------------------------------------------------
     m_preview = new PreviewPane(this);
@@ -211,9 +248,10 @@ void MainWindow::buildUi() {
     busyBar->setRange(0, 0);  // moving "busy" animation
     busyBar->setTextVisible(false);
     busyBar->setFixedSize(90, 12);
-    busyLayout->addWidget(new QLabel(tr("Saving tags…"), m_busyWidget));
+    busyLayout->addWidget(new QLabel(tr("Updating tags…"), m_busyWidget));
     busyLayout->addWidget(busyBar);
-    m_busyWidget->setToolTip(tr("The program is still writing tags to the library. You can keep working."));
+    m_busyWidget->setToolTip(tr("The program is still working on the tag libraries (saving tags or "
+                                "looking for moved files). You can keep working."));
     m_busyWidget->hide();
     statusBar()->addPermanentWidget(m_busyWidget);
     m_busyTimer = new QTimer(this);
@@ -267,11 +305,14 @@ void MainWindow::buildMenus() {
     tags->addAction(tr("&Remove tags from selected…"), this, &MainWindow::untagSelected);
     tags->addSeparator();
     tags->addAction(tr("Remove a&ll tags from selected"), this, &MainWindow::removeSelectedFromLibrary);
+    tags->addSeparator();
+    tags->addAction(tr("&Manage tags (rename, merge, delete)…"), this, &MainWindow::showTagManager)
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T));
 
     QMenu* tools = menuBar()->addMenu(tr("T&ools"));
     tools->addAction(tr("&Libraries…"), this, &MainWindow::showLibraries);
     tools->addSeparator();
-    tools->addAction(tr("&Check files now"), this, &MainWindow::checkFiles)
+    tools->addAction(tr("&Check files and find moved ones now"), this, &MainWindow::checkFiles)
         ->setShortcut(QKeySequence(Qt::Key_F5));
     tools->addAction(tr("Re-link &missing files…"), this, &MainWindow::relinkMissing);
 
@@ -308,26 +349,136 @@ void MainWindow::onResults(const QList<FileRecord>& rows) {
 
 void MainWindow::onTags(const QList<TagInfo>& tags) {
     const QStringList checked = checkedTags();
-    QStringList stillChecked;
+    const QStringList excluded = excludedTags();
+    int stillActive = 0;
     {
         const QSignalBlocker blocker(m_tagList);
         m_tagList->clear();
         for (const TagInfo& t : tags) {
-            auto* item = new QListWidgetItem(QStringLiteral("%1  (%2)").arg(t.name).arg(t.count), m_tagList);
+            auto* item = new QListWidgetItem(m_tagList);
             item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
             const bool on = checked.contains(t.name, Qt::CaseInsensitive);
+            const bool off = !on && excluded.contains(t.name, Qt::CaseInsensitive);
             item->setCheckState(on ? Qt::Checked : Qt::Unchecked);
             item->setData(Qt::UserRole, t.name);
-            if (on)
-                stillChecked << t.name;
+            item->setData(Qt::UserRole + 1, t.count);
+            item->setData(Qt::UserRole + 2, off);
+            updateTagItem(item);
+            if (on || off)
+                ++stillActive;
         }
     }
     m_tagCount = static_cast<int>(tags.size());
     applyTagSearch();
-    // A checked tag can vanish (last file untagged, library offline): re-run the query.
-    if (stillChecked.size() != checked.size())
+    // A ticked or excluded tag can vanish (last file untagged, library offline): re-run the query.
+    if (stillActive != checked.size() + excluded.size())
         triggerQuery();
     updateStatus();
+}
+
+void MainWindow::updateTagItem(QListWidgetItem* item) {
+    const QSignalBlocker blocker(m_tagList);
+    const QString name = item->data(Qt::UserRole).toString();
+    const int count = item->data(Qt::UserRole + 1).toInt();
+    if (item->data(Qt::UserRole + 2).toBool()) {
+        item->setText(tr("NOT  %1  (%2)").arg(name).arg(count));
+        item->setForeground(QBrush(QColor(0xc6, 0x28, 0x28)));
+        QFont f = m_tagList->font();
+        f.setStrikeOut(true);
+        item->setFont(f);
+        item->setToolTip(tr("Excluded: files with this tag are hidden. Right-click to change."));
+    } else {
+        item->setText(QStringLiteral("%1  (%2)").arg(name).arg(count));
+        item->setForeground(QBrush());
+        item->setFont(m_tagList->font());
+        item->setToolTip(tr("Tick to show files with this tag. Right-click to exclude, rename or delete it."));
+    }
+}
+
+void MainWindow::setTagExcluded(QListWidgetItem* item, bool excluded) {
+    const QSignalBlocker blocker(m_tagList);
+    item->setData(Qt::UserRole + 2, excluded);
+    if (excluded)
+        item->setCheckState(Qt::Unchecked);
+    updateTagItem(item);
+}
+
+QStringList MainWindow::excludedTags() const {
+    QStringList out;
+    for (int i = 0; i < m_tagList->count(); ++i) {
+        const QListWidgetItem* it = m_tagList->item(i);
+        if (it->data(Qt::UserRole + 2).toBool())
+            out << it->data(Qt::UserRole).toString();
+    }
+    return out;
+}
+
+void MainWindow::showTagListMenu(const QPoint& pos) {
+    QListWidgetItem* item = m_tagList->itemAt(pos);
+    QMenu menu(this);
+    if (item) {
+        const QString name = item->data(Qt::UserRole).toString();
+        const bool on = item->checkState() == Qt::Checked;
+        const bool off = item->data(Qt::UserRole + 2).toBool();
+        menu.addAction(tr("Show only files with \"%1\"").arg(name), this,
+                       [this, name] { showFilesWithTag(name); });
+        menu.addSeparator();
+        QAction* must = menu.addAction(tr("Must have this tag (tick)"), this, [this, item] {
+            setTagExcluded(item, false);
+            item->setCheckState(Qt::Checked);  // triggers the query
+        });
+        must->setCheckable(true);
+        must->setChecked(on);
+        QAction* mustNot = menu.addAction(tr("Must NOT have this tag (exclude)"), this, [this, item] {
+            setTagExcluded(item, true);
+            triggerQuery();
+        });
+        mustNot->setCheckable(true);
+        mustNot->setChecked(off);
+        QAction* neither = menu.addAction(tr("Neither (ignore this tag)"), this, [this, item] {
+            setTagExcluded(item, false);
+            const QSignalBlocker blocker(m_tagList);
+            item->setCheckState(Qt::Unchecked);
+            triggerQuery();
+        });
+        neither->setEnabled(on || off);
+        menu.addSeparator();
+        menu.addAction(tr("Rename tag…"), this, [this, name] {
+            QStringList existing;
+            for (const TagInfo& t : m_manager->mergedTags())
+                existing << t.name;
+            QString to;
+            if (TagManagerDialog::askRename(this, name, existing, &to))
+                renameTags({name}, to);
+        });
+        menu.addAction(tr("Delete tag…"), this, [this, name, item] {
+            if (TagManagerDialog::confirmDelete(this, {name}, item->data(Qt::UserRole + 1).toInt()))
+                deleteTags({name});
+        });
+        menu.addSeparator();
+    }
+    menu.addAction(tr("Manage tags…"), this, &MainWindow::showTagManager);
+    menu.exec(m_tagList->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::showFilesWithTag(const QString& tag) {
+    {
+        const QSignalBlocker blocker(m_tagList);
+        for (int i = 0; i < m_tagList->count(); ++i) {
+            QListWidgetItem* it = m_tagList->item(i);
+            const bool match = it->data(Qt::UserRole).toString().compare(tag, Qt::CaseInsensitive) == 0;
+            it->setData(Qt::UserRole + 2, false);
+            it->setCheckState(match ? Qt::Checked : Qt::Unchecked);
+            updateTagItem(it);
+        }
+    }
+    {
+        const QSignalBlocker blocker(m_nameEdit);
+        m_nameEdit->clear();
+    }
+    applyTagSearch();
+    triggerQuery();
+    m_tabs->setCurrentIndex(1);  // "Tagged files"
 }
 
 void MainWindow::onMessage(const QString& text) {
@@ -373,6 +524,7 @@ QStringList MainWindow::checkedTags() const {
 void MainWindow::triggerQuery() {
     QueryParams p;
     p.tags = checkedTags();
+    p.excludeTags = excludedTags();
     p.mode = static_cast<MatchMode>(m_mode->currentData().toInt());
     p.nameFilter = m_nameEdit->text();
     m_manager->setQuery(p);
@@ -384,18 +536,328 @@ void MainWindow::applyTagSearch() {
         QListWidgetItem* it = m_tagList->item(i);
         const bool match = needle.isEmpty() ||
                            it->data(Qt::UserRole).toString().contains(needle, Qt::CaseInsensitive);
-        // Checked tags stay visible so the active filter is never hidden.
-        it->setHidden(!match && it->checkState() != Qt::Checked);
+        // Ticked and excluded tags stay visible so the active filter is never hidden.
+        it->setHidden(!match && it->checkState() != Qt::Checked &&
+                      !it->data(Qt::UserRole + 2).toBool());
     }
 }
 
 void MainWindow::clearTagSelection() {
     {
         const QSignalBlocker blocker(m_tagList);
-        for (int i = 0; i < m_tagList->count(); ++i)
-            m_tagList->item(i)->setCheckState(Qt::Unchecked);
+        for (int i = 0; i < m_tagList->count(); ++i) {
+            QListWidgetItem* it = m_tagList->item(i);
+            it->setCheckState(Qt::Unchecked);
+            if (it->data(Qt::UserRole + 2).toBool()) {
+                it->setData(Qt::UserRole + 2, false);
+                updateTagItem(it);
+            }
+        }
     }
+    applyTagSearch();
     triggerQuery();
+}
+
+// ---------------------------------------------------------------------------
+// saved searches
+// ---------------------------------------------------------------------------
+
+namespace {
+QSettings appSettings() {
+    return QSettings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
+                     QStringLiteral("TagNavigator"));
+}
+}  // namespace
+
+void MainWindow::loadSavedSearches() {
+    QSettings s = appSettings();
+    m_saved.clear();
+    const int n = s.beginReadArray(QStringLiteral("savedSearches"));
+    for (int i = 0; i < n; ++i) {
+        s.setArrayIndex(i);
+        SavedSearch ss;
+        ss.name = s.value(QStringLiteral("name")).toString();
+        ss.include = s.value(QStringLiteral("include")).toStringList();
+        ss.exclude = s.value(QStringLiteral("exclude")).toStringList();
+        ss.mode = s.value(QStringLiteral("mode")).toInt();
+        ss.nameFilter = s.value(QStringLiteral("nameFilter")).toString();
+        if (!ss.name.isEmpty())
+            m_saved.append(ss);
+    }
+    s.endArray();
+    refreshSavedList();
+}
+
+void MainWindow::storeSavedSearches() {
+    QSettings s = appSettings();
+    s.remove(QStringLiteral("savedSearches"));
+    s.beginWriteArray(QStringLiteral("savedSearches"));
+    for (int i = 0; i < m_saved.size(); ++i) {
+        s.setArrayIndex(i);
+        const SavedSearch& ss = m_saved.at(i);
+        s.setValue(QStringLiteral("name"), ss.name);
+        s.setValue(QStringLiteral("include"), ss.include);
+        s.setValue(QStringLiteral("exclude"), ss.exclude);
+        s.setValue(QStringLiteral("mode"), ss.mode);
+        s.setValue(QStringLiteral("nameFilter"), ss.nameFilter);
+    }
+    s.endArray();
+    s.sync();
+}
+
+QString MainWindow::describe(const SavedSearch& s) const {
+    QStringList lines;
+    if (!s.include.isEmpty())
+        lines << (s.mode == static_cast<int>(MatchMode::Any) ? tr("Any of: %1") : tr("All of: %1"))
+                     .arg(s.include.join(QStringLiteral(", ")));
+    if (!s.exclude.isEmpty())
+        lines << tr("NOT: %1").arg(s.exclude.join(QStringLiteral(", ")));
+    if (!s.nameFilter.isEmpty())
+        lines << tr("Name contains: %1").arg(s.nameFilter);
+    return lines.join(QLatin1Char('\n'));
+}
+
+void MainWindow::refreshSavedList() {
+    m_savedList->clear();
+    for (const SavedSearch& s : std::as_const(m_saved)) {
+        auto* item = new QListWidgetItem(s.name, m_savedList);
+        item->setToolTip(describe(s));
+    }
+    if (m_saved.isEmpty()) {
+        auto* hint = new QListWidgetItem(tr("(none yet: tick tags, then Save current…)"), m_savedList);
+        hint->setFlags(Qt::NoItemFlags);
+    }
+}
+
+void MainWindow::saveCurrentSearch() {
+    SavedSearch s;
+    s.include = checkedTags();
+    s.exclude = excludedTags();
+    s.mode = m_mode->currentData().toInt();
+    s.nameFilter = m_nameEdit->text().trimmed();
+    if (s.include.isEmpty() && s.exclude.isEmpty() && s.nameFilter.isEmpty()) {
+        QMessageBox::information(this, tr("Save search"),
+                                 tr("Tick or exclude some tags (or type a file name filter) first, "
+                                    "then save the search."));
+        return;
+    }
+    QString suggestion = s.include.join(s.mode == static_cast<int>(MatchMode::Any) ? QStringLiteral(" or ")
+                                                                                  : QStringLiteral(" + "));
+    for (const QString& t : std::as_const(s.exclude))
+        suggestion += (suggestion.isEmpty() ? QStringLiteral("not ") : QStringLiteral(" - not ")) + t;
+    if (!s.nameFilter.isEmpty())
+        suggestion += (suggestion.isEmpty() ? QString() : QStringLiteral(" ")) +
+                      QStringLiteral("\"%1\"").arg(s.nameFilter);
+    bool ok = false;
+    s.name = QInputDialog::getText(this, tr("Save search"), tr("Name of this search:"), QLineEdit::Normal,
+                                   suggestion, &ok)
+                 .simplified();
+    if (!ok || s.name.isEmpty())
+        return;
+    int index = -1;
+    for (int i = 0; i < m_saved.size(); ++i)
+        if (m_saved.at(i).name.compare(s.name, Qt::CaseInsensitive) == 0)
+            index = i;
+    if (index >= 0) {
+        if (QMessageBox::question(this, tr("Save search"),
+                                  tr("A saved search \"%1\" already exists. Replace it?").arg(s.name)) !=
+            QMessageBox::Yes)
+            return;
+        m_saved[index] = s;
+    } else {
+        m_saved.append(s);
+        index = static_cast<int>(m_saved.size()) - 1;
+    }
+    storeSavedSearches();
+    refreshSavedList();
+    m_savedList->setCurrentRow(index);
+    statusBar()->showMessage(tr("Search saved. Click it in \"Saved searches\" to run it again."), 5000);
+}
+
+void MainWindow::deleteSavedSearch() {
+    const int row = m_savedList->currentRow();
+    if (row < 0 || row >= m_saved.size()) {
+        statusBar()->showMessage(tr("Select a saved search first."), 4000);
+        return;
+    }
+    if (QMessageBox::question(this, tr("Delete saved search"),
+                              tr("Delete the saved search \"%1\"?\nNo files or tags are changed.")
+                                  .arg(m_saved.at(row).name)) != QMessageBox::Yes)
+        return;
+    m_saved.removeAt(row);
+    storeSavedSearches();
+    refreshSavedList();
+}
+
+void MainWindow::applySavedSearch(int index) {
+    if (index < 0 || index >= m_saved.size())
+        return;
+    const SavedSearch s = m_saved.at(index);
+    QStringList found;
+    {
+        const QSignalBlocker blocker(m_tagList);
+        for (int i = 0; i < m_tagList->count(); ++i) {
+            QListWidgetItem* it = m_tagList->item(i);
+            const QString name = it->data(Qt::UserRole).toString();
+            const bool on = s.include.contains(name, Qt::CaseInsensitive);
+            const bool off = !on && s.exclude.contains(name, Qt::CaseInsensitive);
+            it->setCheckState(on ? Qt::Checked : Qt::Unchecked);
+            it->setData(Qt::UserRole + 2, off);
+            updateTagItem(it);
+            if (on || off)
+                found << name;
+        }
+    }
+    {
+        const QSignalBlocker b1(m_mode);
+        const int modeIndex = m_mode->findData(s.mode);
+        if (modeIndex >= 0)
+            m_mode->setCurrentIndex(modeIndex);
+    }
+    {
+        const QSignalBlocker b2(m_nameEdit);
+        m_nameEdit->setText(s.nameFilter);
+    }
+    applyTagSearch();
+    triggerQuery();
+    m_tabs->setCurrentIndex(1);  // results are shown in "Tagged files"
+
+    QStringList missing;
+    for (const QString& t : s.include + s.exclude)
+        if (!found.contains(t, Qt::CaseInsensitive))
+            missing << t;
+    if (!missing.isEmpty())
+        statusBar()->showMessage(tr("Not available right now (no file has it, or its library is offline): %1")
+                                     .arg(missing.join(QStringLiteral(", "))),
+                                 8000);
+    else
+        statusBar()->showMessage(tr("Saved search: %1").arg(s.name), 4000);
+}
+
+void MainWindow::renameInSavedSearches(const QStringList& from, const QString& to) {
+    auto fix = [&](QStringList& list) {
+        QStringList out;
+        for (const QString& t : std::as_const(list)) {
+            const QString n = (from.contains(t, Qt::CaseInsensitive) && !to.isEmpty()) ? to : t;
+            if (from.contains(t, Qt::CaseInsensitive) && to.isEmpty())
+                continue;  // deleted tag
+            if (!out.contains(n, Qt::CaseInsensitive))
+                out << n;
+        }
+        const bool changed = out != list;
+        list = out;
+        return changed;
+    };
+    bool changed = false;
+    for (SavedSearch& s : m_saved) {
+        changed = fix(s.include) || changed;
+        changed = fix(s.exclude) || changed;
+    }
+    if (changed) {
+        storeSavedSearches();
+        refreshSavedList();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tag management
+// ---------------------------------------------------------------------------
+
+void MainWindow::showTagManager() {
+    TagManagerDialog dlg(m_manager, this);
+    connect(&dlg, &TagManagerDialog::renameRequested, this, &MainWindow::renameTags);
+    connect(&dlg, &TagManagerDialog::deleteRequested, this, &MainWindow::deleteTags);
+    connect(&dlg, &TagManagerDialog::showFilesRequested, this, [this, &dlg](const QString& tag) {
+        showFilesWithTag(tag);
+        dlg.accept();
+    });
+    dlg.exec();
+}
+
+void MainWindow::renameTags(const QStringList& fromIn, const QString& toIn) {
+    const QString to = LibraryDb::normalizeTags({toIn}).value(0);
+    QStringList from;
+    for (const QString& f : fromIn)
+        if (f != to)  // already exactly this name
+            from << f;
+    if (to.isEmpty() || from.isEmpty())
+        return;
+
+    // Undo data, from the tags every file has right now.
+    UndoStep step;
+    if (from.size() == 1 && from.first().compare(to, Qt::CaseInsensitive) == 0) {
+        step.kind = UndoStep::TagRespelled;  // only the spelling changes
+        step.from = from.first();
+        step.to = to;
+    } else {
+        step.kind = UndoStep::TagsReplaced;
+        const auto& tagged = m_folderModel->tagged();
+        for (auto it = tagged.constBegin(); it != tagged.constEnd(); ++it) {
+            QStringList had;
+            for (const QString& t : it.value().tags)
+                if (from.contains(t, Qt::CaseInsensitive) && t.compare(to, Qt::CaseInsensitive) != 0)
+                    had << t;
+            if (had.isEmpty())
+                continue;
+            const QString path = QDir::cleanPath(it.value().absPath);
+            step.pathTags2.append({path, had});
+            if (!it.value().tags.contains(to, Qt::CaseInsensitive))
+                step.pathTags.append({path, {to}});
+        }
+    }
+    step.text = from.size() == 1 ? tr("Rename tag \"%1\" to \"%2\"").arg(from.first(), to)
+                                 : tr("Merge %n tags into \"%1\"", nullptr, static_cast<int>(from.size())).arg(to);
+
+    QStringList offline;
+    for (const QString& f : std::as_const(from))
+        offline = m_manager->renameTag(f, to);
+
+    // Keep the tag ticked / excluded under its new name.
+    for (int i = 0; i < m_tagList->count(); ++i) {
+        QListWidgetItem* it = m_tagList->item(i);
+        if (from.contains(it->data(Qt::UserRole).toString(), Qt::CaseInsensitive)) {
+            const QSignalBlocker blocker(m_tagList);
+            it->setData(Qt::UserRole, to);
+        }
+    }
+    renameInSavedSearches(from, to);
+    pushUndo(step);
+    statusBar()->showMessage(step.text, 5000);
+    if (!offline.isEmpty())
+        QMessageBox::information(this, tr("Tags"),
+                                 tr("These libraries are not connected and were not changed:\n%1\n\n"
+                                    "Do the same again when they are connected.")
+                                     .arg(offline.join(QStringLiteral(", "))));
+}
+
+void MainWindow::deleteTags(const QStringList& names) {
+    if (names.isEmpty())
+        return;
+    UndoStep step;
+    step.kind = UndoStep::TagsRemoved;
+    step.text = names.size() == 1 ? tr("Delete tag \"%1\"").arg(names.first())
+                                  : tr("Delete %n tags", nullptr, static_cast<int>(names.size()));
+    const auto& tagged = m_folderModel->tagged();
+    for (auto it = tagged.constBegin(); it != tagged.constEnd(); ++it) {
+        QStringList had;
+        for (const QString& t : it.value().tags)
+            if (names.contains(t, Qt::CaseInsensitive))
+                had << t;
+        if (!had.isEmpty())
+            step.pathTags.append({QDir::cleanPath(it.value().absPath), had});
+    }
+    QStringList offline;
+    for (const QString& n : names)
+        offline = m_manager->deleteTag(n);
+    renameInSavedSearches(names, QString());
+    if (!step.pathTags.isEmpty())
+        pushUndo(step);
+    statusBar()->showMessage(step.text, 5000);
+    if (!offline.isEmpty())
+        QMessageBox::information(this, tr("Tags"),
+                                 tr("These libraries are not connected and were not changed:\n%1\n\n"
+                                    "Do the same again when they are connected.")
+                                     .arg(offline.join(QStringLiteral(", "))));
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +1286,14 @@ void MainWindow::showContextMenu(const QPoint& pos) {
 // drag & drop from Explorer
 // ---------------------------------------------------------------------------
 
+void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    // Back from Explorer: files may have been moved or renamed there. The
+    // manager limits this to once every couple of minutes.
+    if (event->type() == QEvent::ActivationChange && isActiveWindow())
+        m_manager->maintainSoon();
+}
+
 void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
     if (event->mimeData()->hasUrls())
         event->acceptProposedAction();
@@ -1246,6 +1716,24 @@ void MainWindow::undo() {
     case UndoStep::TagsRemoved:
         m_manager->restoreTags(step.pathTags);
         break;
+    case UndoStep::TagsReplaced:
+        // Take the new tag off the files that did not have it, then give the old
+        // tags back (both run in order on each library's thread).
+        m_manager->removeTagsByPath(step.pathTags);
+        m_manager->restoreTags(step.pathTags2);
+        break;
+    case UndoStep::TagRespelled: {
+        m_manager->renameTag(step.to, step.from);
+        for (int i = 0; i < m_tagList->count(); ++i) {
+            QListWidgetItem* it = m_tagList->item(i);
+            if (it->data(Qt::UserRole).toString().compare(step.to, Qt::CaseInsensitive) == 0) {
+                const QSignalBlocker blocker(m_tagList);
+                it->setData(Qt::UserRole, step.from);
+            }
+        }
+        renameInSavedSearches({step.to}, step.from);
+        break;
+    }
     }
 
     if (!error.isEmpty())

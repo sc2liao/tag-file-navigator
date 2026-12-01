@@ -12,6 +12,7 @@ class QDockWidget;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QListWidgetItem;
 class QSortFilterProxyModel;
 class QTableView;
 class QTabWidget;
@@ -30,6 +31,7 @@ public:
     explicit MainWindow(LibraryManager* manager, QWidget* parent = nullptr);
 
 protected:
+    void changeEvent(QEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
 
@@ -67,6 +69,7 @@ private slots:
     void onSelectionChanged();
 
     void showLibraries();
+    void showTagManager();
     void checkFiles();
     void relinkMissing();
     void about();
@@ -86,14 +89,43 @@ private:
 
     // Undo (Ctrl+Z) for file operations and tag edits made in this app.
     struct UndoStep {
-        enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved };
+        enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved, TagsReplaced, TagRespelled };
         Kind kind = FileMove;
         QString text;                                // e.g. "Move 3 item(s)"
         QList<QPair<QString, QString>> pairs;        // FileMove / FileCopy: (old, new)
         QStringList paths;                           // Recycle: deleted paths
         QList<QPair<QString, QStringList>> pathTags; // tags to put back (Recycle, TagsRemoved)
-                                                     // or take off (TagsAdded)
+                                                     // or take off (TagsAdded, TagsReplaced)
+        QList<QPair<QString, QStringList>> pathTags2;// TagsReplaced: tags to put back afterwards
+        QString from, to;                            // TagRespelled: case-only rename
     };
+    // Tag list: tick = must have, "excluded" = must NOT have (right-click).
+    QStringList excludedTags() const;
+    void setTagExcluded(QListWidgetItem* item, bool excluded);
+    void updateTagItem(QListWidgetItem* item);
+    void showTagListMenu(const QPoint& pos);
+    void showFilesWithTag(const QString& tag);
+
+    // Tag management (the work behind the Manage tags window), with undo.
+    void renameTags(const QStringList& from, const QString& to);
+    void deleteTags(const QStringList& names);
+
+    // Saved searches (per computer, in the settings file).
+    struct SavedSearch {
+        QString name;
+        QStringList include, exclude;
+        int mode = 0;  // MatchMode
+        QString nameFilter;
+    };
+    void loadSavedSearches();
+    void storeSavedSearches();
+    void refreshSavedList();
+    void saveCurrentSearch();
+    void deleteSavedSearch();
+    void applySavedSearch(int index);
+    QString describe(const SavedSearch& s) const;
+    void renameInSavedSearches(const QStringList& from, const QString& to);
+
     void pushUndo(const UndoStep& step);
     void updateUndoAction();
     QList<FileRecord> selectedRecords() const;        // of the visible tab
@@ -114,6 +146,8 @@ private:
     QSortFilterProxyModel* m_proxy;
     QTableView* m_view;
     QListWidget* m_tagList;
+    QListWidget* m_savedList = nullptr;
+    QList<SavedSearch> m_saved;
     QLineEdit* m_tagSearch;
     QLineEdit* m_nameEdit;
     QComboBox* m_mode;

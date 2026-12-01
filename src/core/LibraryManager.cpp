@@ -2,6 +2,7 @@
 
 #include "platform.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QRegularExpression>
@@ -40,6 +41,11 @@ LibraryManager::LibraryManager(QObject* parent) : QObject(parent) {
     m_backupTimer.setSingleShot(true);
     m_backupTimer.setInterval(3000);
     connect(&m_backupTimer, &QTimer::timeout, this, &LibraryManager::writeBackups);
+
+    // Safety net for files moved in Explorer while the app is open in the background.
+    m_maintainTimer.setInterval(10 * 60 * 1000);
+    connect(&m_maintainTimer, &QTimer::timeout, this, [this] { maintainAll(false); });
+    m_maintainTimer.start();
 
     m_backupDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
                   QStringLiteral("/backups");
@@ -296,6 +302,11 @@ void LibraryManager::onStateChanged() {
         lib->loadTags();
         lib->query(m_token, m_params);
         queryAll();
+        // A library (re)connected: files may have been moved meanwhile.
+        QTimer::singleShot(3000, lib, [lib] {
+            if (lib->state() == Library::State::Online)
+                lib->autoMaintain(false);
+        });
     } else if (lib) {
         // Offline or disabled: its files must disappear from the display at once.
         m_results.remove(lib->id());
@@ -368,6 +379,10 @@ void LibraryManager::emitResults() {
 }
 
 void LibraryManager::emitTags() {
+    emit tagsChanged(mergedTags());
+}
+
+QList<TagInfo> LibraryManager::mergedTags() const {
     // Tags are matched by name (case-insensitive) across libraries.
     QHash<QString, TagInfo> merged;
     for (Library* lib : std::as_const(m_libs)) {
@@ -386,7 +401,7 @@ void LibraryManager::emitTags() {
     std::sort(list.begin(), list.end(), [](const TagInfo& a, const TagInfo& b) {
         return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
     });
-    emit tagsChanged(list);
+    return list;
 }
 
 QStringList LibraryManager::knownTags() const {
@@ -586,10 +601,43 @@ QList<QPair<QString, QStringList>> LibraryManager::tagsUnder(const QStringList& 
     return out;
 }
 
-void LibraryManager::checkAll() {
+QStringList LibraryManager::offlineNames() const {
+    QStringList out;
+    for (const Library* lib : m_libs)
+        if (lib->enabled() && lib->state() != Library::State::Online)
+            out << lib->name();
+    return out;
+}
+
+QStringList LibraryManager::renameTag(const QString& from, const QString& to) {
     for (Library* lib : std::as_const(m_libs))
         if (lib->state() == Library::State::Online)
-            lib->checkFiles();
+            lib->renameTag(from, to);
+    return offlineNames();
+}
+
+QStringList LibraryManager::deleteTag(const QString& name) {
+    for (Library* lib : std::as_const(m_libs))
+        if (lib->state() == Library::State::Online)
+            lib->deleteTag(name);
+    return offlineNames();
+}
+
+void LibraryManager::checkAll() {
+    maintainAll(true);
+}
+
+void LibraryManager::maintainAll(bool verbose) {
+    m_lastMaintain = QDateTime::currentMSecsSinceEpoch();
+    for (Library* lib : std::as_const(m_libs))
+        if (lib->state() == Library::State::Online)
+            lib->autoMaintain(verbose);
+}
+
+void LibraryManager::maintainSoon() {
+    if (QDateTime::currentMSecsSinceEpoch() - m_lastMaintain < 2 * 60 * 1000)
+        return;
+    maintainAll(false);
 }
 
 void LibraryManager::relinkAll(const QStringList& dirs) {
