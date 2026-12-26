@@ -32,6 +32,10 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(LibraryManager* manager, QWidget* parent = nullptr);
 
+    // Files/folders handed over from outside (command line, Explorer "Send to",
+    // a second start of the program): brings the window up and asks for tags.
+    void handleExternalPaths(const QStringList& paths);
+
 protected:
     void changeEvent(QEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -149,6 +153,11 @@ private:
     QString describe(const SavedSearch& s) const;
     void renameInSavedSearches(const QStringList& from, const QString& to);
 
+    // Explorer "Send to" entry (a shortcut to this program).
+    QString sendToShortcut() const;
+    void setSendToEntry(bool on);
+    void processExternalPaths();
+
     void pushUndo(const UndoStep& step);
     void updateUndoAction();
     QList<FileRecord> selectedRecords() const;        // of the visible tab
@@ -199,6 +208,7 @@ private:
     QDockWidget* m_previewDock = nullptr;
     QAction* m_actUndo = nullptr;
     QList<UndoStep> m_undo;
+    QStringList m_externalPaths;  // waiting until no dialog is open
     QStringList m_clipPaths;  // Browse tab clipboard (internal, so tags can follow)
     bool m_clipCut = false;
     int m_tagCount = 0;

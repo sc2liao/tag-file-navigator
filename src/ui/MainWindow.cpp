@@ -54,6 +54,7 @@
 #include <QVBoxLayout>
 
 #include <atomic>
+#include <utility>
 #include <limits>
 
 namespace tagnav {
@@ -367,6 +368,24 @@ void MainWindow::buildMenus() {
     tools->addAction(tr("&Check files and find moved ones now"), this, &MainWindow::checkFiles)
         ->setShortcut(QKeySequence(Qt::Key_F5));
     tools->addAction(tr("Re-link &missing files…"), this, &MainWindow::relinkMissing);
+    if (!sendToShortcut().isEmpty()) {
+        tools->addSeparator();
+        QAction* sendTo = tools->addAction(tr("Add to Explorer's \"&Send to\" menu"));
+        sendTo->setCheckable(true);
+        sendTo->setToolTip(tr("Right-click files or folders in Explorer > Send to > Tag Navigator "
+                              "to tag them (Windows 11: \"Show more options\" first)"));
+        connect(tools, &QMenu::aboutToShow, sendTo, [this, sendTo] {
+            const QSignalBlocker blocker(sendTo);
+            sendTo->setChecked(QFileInfo::exists(sendToShortcut()));
+        });
+        connect(sendTo, &QAction::toggled, this, &MainWindow::setSendToEntry);
+        // The program was moved (e.g. a new version unzipped elsewhere): point the
+        // entry at this copy. A still existing other copy is left alone.
+        const QFileInfo link(sendToShortcut());
+        if (link.exists() && !QFileInfo::exists(link.symLinkTarget()))
+            platform::createShortcut(link.filePath(), QCoreApplication::applicationFilePath(),
+                                     tr("Add tags with Tag Navigator"), nullptr);
+    }
 
     QMenu* help = menuBar()->addMenu(tr("&Help"));
     help->addAction(tr("&About"), this, &MainWindow::about);
@@ -2135,6 +2154,66 @@ void MainWindow::onAllFiles(const QList<FileRecord>& rows) {
     m_folderModel->setTagged(std::move(map));
     m_folderProxy->refilter();  // the untagged / tagged filter depends on this set
     onSelectionChanged();       // refresh the preview's tag list
+}
+
+// ---------------------------------------------------------------------------
+// files from outside: command line, Explorer "Send to", a second start
+// ---------------------------------------------------------------------------
+
+void MainWindow::handleExternalPaths(const QStringList& paths) {
+    if (isMinimized())
+        showNormal();
+    show();
+    raise();
+    activateWindow();
+    for (const QString& p : paths)
+        if (QFileInfo::exists(p))
+            m_externalPaths << QDir::cleanPath(QFileInfo(p).absoluteFilePath());
+    if (!m_externalPaths.isEmpty())
+        QTimer::singleShot(0, this, &MainWindow::processExternalPaths);
+}
+
+void MainWindow::processExternalPaths() {
+    if (m_externalPaths.isEmpty())
+        return;
+    if (QApplication::activeModalWidget()) {
+        // A dialog is open (maybe the previous "Send to"): come back when it is closed.
+        QTimer::singleShot(500, this, &MainWindow::processExternalPaths);
+        return;
+    }
+    QStringList files, dirs;
+    const QStringList paths = std::exchange(m_externalPaths, QStringList());
+    for (const QString& p : paths)
+        (QFileInfo(p).isDir() ? dirs : files) << p;
+    files.removeDuplicates();
+    dirs.removeDuplicates();
+    if (expandFolders(&files, dirs))
+        tagPaths(files);
+}
+
+QString MainWindow::sendToShortcut() const {
+    const QString dir = platform::sendToFolder();
+    return dir.isEmpty() ? QString() : dir + QStringLiteral("/Tag Navigator.lnk");
+}
+
+void MainWindow::setSendToEntry(bool on) {
+    const QString link = sendToShortcut();
+    if (on) {
+        QString err;
+        if (!platform::createShortcut(link, QCoreApplication::applicationFilePath(),
+                                      tr("Add tags with Tag Navigator"), &err)) {
+            QMessageBox::warning(this, tr("Send to"), err);
+            return;
+        }
+        QMessageBox::information(
+            this, tr("Send to"),
+            tr("Done. In Explorer, right-click files or folders and choose Send to > Tag Navigator "
+               "to add tags to them.\n(Windows 11: choose \"Show more options\" first.)\n\n"
+               "If you move this program to another folder, open it once from there so the entry "
+               "follows."));
+    } else if (QFileInfo::exists(link) && !QFile::remove(link)) {
+        QMessageBox::warning(this, tr("Send to"), tr("Could not remove %1").arg(QDir::toNativeSeparators(link)));
+    }
 }
 
 // ---------------------------------------------------------------------------

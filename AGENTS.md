@@ -38,7 +38,7 @@ so the unit tests run anywhere Qt 6 is installed. Debian/Ubuntu:
 then `cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure`.
 (The GUI target also builds if Qt Widgets dev files are present, but it cannot be run headless.)
 
-Required packages in short: Qt 6.5+ (Core, Gui, Widgets, Sql with the SQLite driver, Test),
+Required packages in short: Qt 6.5+ (Core, Gui, Widgets, Sql with the SQLite driver, Network, Test),
 CMake 3.21+, a C++17 compiler (MinGW 13 or MSVC 2022+), Ninja recommended. No other dependencies.
 `pip`/`npm` are not used.
 
@@ -59,7 +59,8 @@ src/core/Library.*         UI-thread handle + LibraryWorker on its own QThread. 
 src/core/LibraryManager.*  All libraries: routing by path, merged results/tags, USB detection, QSettings, backups.
 src/core/DriveWatcher.*    WM_DEVICECHANGE (debounced) + 5 s poll.
 src/core/platform.*        Win32: volume serial, NTFS file id, show in Explorer. Neutral stubs elsewhere.
-src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation) + "Open with" dialog.
+src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation), "Open with" dialog,
+                           "Send to" shortcut (IShellLinkW), AllowSetForegroundWindow.
                            Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
 src/core/ZipArchive.*      Stored (uncompressed) ZIP writer for "Zip selected / all results". No dependency.
 src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel (+ FolderFilterProxy), PreviewPane, ShellPreview (Windows preview handlers), TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder), TagChips (tag colours, swatches, chip delegate).
@@ -139,6 +140,11 @@ build_local.ps1            One-step local MinGW build.
   `MainWindow::collectFiles`, progress window with Cancel; hidden files and `.tagnav` skipped); remove
   actions on a folder apply to the tagged files below it. Library jobs are counted (`Library::isBusy`)
   and the status bar shows "Updating tags..." while they run longer than 0.5 s.
+- Single instance (`main.cpp`, QLocalServer per user): a second start passes its command-line paths
+  to the running copy (`MainWindow::handleExternalPaths`, waits while a dialog is open) and quits.
+  Tools > Add to Explorer's "Send to" menu writes `%APPDATA%\Microsoft\Windows\SendTo\Tag Navigator.lnk`;
+  files/folders sent there are tagged (folders: every file below). If the shortcut's target no longer
+  exists, it is pointed at the running copy on start.
 - Undo (Ctrl+Z, `MainWindow::undo`) covers file operations and tag edits made in this app, newest first,
   up to 30 steps, for this session only. No redo. Permanent delete cannot be undone.
 - If filename search becomes slow at scale, add SQLite FTS5 (needs a schema version bump).

@@ -1,5 +1,6 @@
 #include "core/LibraryDb.h"
 #include "core/ZipArchive.h"
+#include "core/fileops.h"
 #include "core/platform.h"
 
 #include <QDir>
@@ -55,6 +56,7 @@ private slots:
     void migratesVersion1Library();
     void ratingsAndNotes();
     void zipWriterStoresFiles();
+    void shortcutPointsToTarget();
 };
 
 void TestLibraryDb::tagAndQuery() {
@@ -658,6 +660,21 @@ void TestLibraryDb::zipWriterStoresFiles() {
     QVERIFY(writeZip(tmp.path() + "/none.zip", {tmp.path() + "/src/missing.txt"}).error.size() > 0);
     QVERIFY(!QFile::exists(tmp.path() + "/none.zip"));
     QVERIFY(!QFile::exists(tmp.path() + "/none.zip.part"));
+}
+
+void TestLibraryDb::shortcutPointsToTarget() {
+#ifdef Q_OS_WIN
+    QTemporaryDir tmp;
+    const QString target = makeFile(tmp.path(), "app/program.exe", "x");
+    const QString link = tmp.path() + "/Send to entry.lnk";
+    QString err;
+    QVERIFY2(platform::createShortcut(link, target, "test", &err), qPrintable(err));
+    QVERIFY(QFileInfo(link).isShortcut());
+    QCOMPARE(QDir::cleanPath(QFileInfo(link).symLinkTarget()).toLower(), QDir::cleanPath(target).toLower());
+    QVERIFY(!platform::sendToFolder().isEmpty());
+#else
+    QSKIP("Windows only");
+#endif
 }
 
 QTEST_GUILESS_MAIN(TestLibraryDb)
