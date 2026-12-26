@@ -1,5 +1,6 @@
 #include "TagManagerDialog.h"
 
+#include "TagChips.h"
 #include "core/LibraryDb.h"
 #include "core/LibraryManager.h"
 
@@ -122,7 +123,9 @@ void TagManagerDialog::refresh() {
     const QList<TagInfo> tags = m_manager->mergedTags();
     m_table->setRowCount(static_cast<int>(tags.size()));
     for (int i = 0; i < tags.size(); ++i) {
-        m_table->setItem(i, ColName, new QTableWidgetItem(tags.at(i).name));
+        auto* name = new QTableWidgetItem(tags.at(i).name);
+        name->setIcon(tagchips::swatch(tags.at(i).color));
+        m_table->setItem(i, ColName, name);
         m_table->setItem(i, ColFiles, new CountItem(tags.at(i).count));
     }
     m_table->setSortingEnabled(true);

@@ -26,6 +26,8 @@ add_library(tagnav_core STATIC
     src/core/DriveWatcher.cpp
     src/core/fileops.h
     src/core/fileops.cpp
+    src/core/ZipArchive.h
+    src/core/ZipArchive.cpp
 )
 target_include_directories(tagnav_core PUBLIC src)
 target_link_libraries(tagnav_core PUBLIC Qt6::Core Qt6::Gui Qt6::Sql)
@@ -58,6 +60,8 @@ qt_add_executable(TagNavigator WIN32
     src/ui/LibraryDialog.cpp
     src/ui/TagManagerDialog.h
     src/ui/TagManagerDialog.cpp
+    src/ui/TagChips.h
+    src/ui/TagChips.cpp
 )
 target_link_libraries(TagNavigator PRIVATE tagnav_core Qt6::Widgets)
 

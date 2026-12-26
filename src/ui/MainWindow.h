@@ -21,6 +21,7 @@ class QTimer;
 namespace tagnav {
 
 class FileTableModel;
+class FolderFilterProxy;
 class FolderModel;
 class LibraryManager;
 class PreviewPane;
@@ -89,7 +90,8 @@ private:
 
     // Undo (Ctrl+Z) for file operations and tag edits made in this app.
     struct UndoStep {
-        enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved, TagsReplaced, TagRespelled };
+        enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved, TagsReplaced, TagRespelled,
+                    TagColor };
         Kind kind = FileMove;
         QString text;                                // e.g. "Move 3 item(s)"
         QList<QPair<QString, QString>> pairs;        // FileMove / FileCopy: (old, new)
@@ -97,7 +99,8 @@ private:
         QList<QPair<QString, QStringList>> pathTags; // tags to put back (Recycle, TagsRemoved)
                                                      // or take off (TagsAdded, TagsReplaced)
         QList<QPair<QString, QStringList>> pathTags2;// TagsReplaced: tags to put back afterwards
-        QString from, to;                            // TagRespelled: case-only rename
+        QString from, to;                            // TagRespelled: case-only rename;
+                                                     // TagColor: tag name, previous colour
     };
     // Tag list: tick = must have, "excluded" = must NOT have (right-click).
     QStringList excludedTags() const;
@@ -109,6 +112,15 @@ private:
     // Tag management (the work behind the Manage tags window), with undo.
     void renameTags(const QStringList& from, const QString& to);
     void deleteTags(const QStringList& names);
+    void setTagColorFor(const QString& name, const QString& color);
+    void applyTagColors(const QList<tagnav::TagInfo>& tags);
+
+    // Tagged files: act on the selection or on every result.
+    QStringList resultPaths(bool allResults) const;
+    void copyResultPaths(bool allResults);
+    void copyResultsToFolder(bool allResults);
+    void zipResults(bool allResults);
+    void zipFiles(const QStringList& paths, const QString& zipPath);
 
     // Saved searches (per computer, in the settings file).
     struct SavedSearch {
@@ -158,7 +170,8 @@ private:
     QTimer* m_nameTimer;
     QTabWidget* m_tabs = nullptr;
     FolderModel* m_folderModel = nullptr;
-    QSortFilterProxyModel* m_folderProxy = nullptr;
+    FolderFilterProxy* m_folderProxy = nullptr;
+    QComboBox* m_browseFilter = nullptr;  // All / Untagged only / Tagged only
     QTableView* m_folderView = nullptr;
     QLineEdit* m_pathEdit = nullptr;
     QAction* m_actOpen = nullptr;

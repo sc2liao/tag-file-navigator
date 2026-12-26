@@ -27,7 +27,8 @@ namespace tagnav {
 //   * Any other library: paths are stored absolute ("C:/Users/me/a.txt").
 class LibraryDb {
 public:
-    static constexpr int kSchemaVersion = 1;
+    // 2: tags.color (tag colours). Migrated in place from 1 by ensureSchema().
+    static constexpr int kSchemaVersion = 2;
 
     explicit LibraryDb(const QString& connectionName);
     ~LibraryDb();
@@ -70,6 +71,9 @@ public:
     // Removes the tag from every file (files left without tags are dropped).
     // Returns the number of files that had it, or -1 on error.
     int deleteTag(const QString& name, QString* err);
+    // Sets (or with "" clears) the colour of a tag, "#RRGGBB". Returns the number
+    // of tags changed (0 if this library does not have the tag), or -1 on error.
+    int setTagColor(const QString& name, const QString& color, QString* err);
 
     QList<TagInfo> allTags(QString* err);
     QList<FileRecord> query(const QueryParams& params, QString* err);

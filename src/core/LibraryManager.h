@@ -76,6 +76,8 @@ public:
     // libraries that are offline now (they are not changed).
     QStringList renameTag(const QString& from, const QString& to);
     QStringList deleteTag(const QString& name);
+    // Colour of a tag in every online library ("" clears it).
+    QStringList setTagColor(const QString& name, const QString& color);
 
     // Check for missing files and find moved/renamed ones again (all online
     // libraries). verbose: report the missing count (the "Check files" menu).

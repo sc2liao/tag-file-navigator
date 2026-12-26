@@ -6,8 +6,12 @@
 #include <QFileIconProvider>
 #include <QHash>
 #include <QIcon>
+#include <QSortFilterProxyModel>
 
 namespace tagnav {
+
+// Which files of a folder the Browse tab shows (folders are always shown).
+enum class TagFilter { All, Untagged, Tagged };
 
 // Table model of ONE folder on disk (like a file manager listing), with an extra
 // Tags column filled from the tagged files of all libraries.
@@ -33,7 +37,10 @@ public:
     void refresh();
 
     // Tagged files of all online libraries, keyed by keyFor(absPath).
-    void setTagged(const QHash<QString, FileRecord>& tagged);
+    void setTagged(QHash<QString, FileRecord> tagged);
+    // Colour of each tag, keyed by lower-case name. Names not listed have no colour.
+    void setTagColors(const QHash<QString, QString>& colors);
+    bool isTagged(const Entry& entry) const;
 
     const Entry& entryAt(int row) const { return m_entries.at(row); }
     // The library record for a tagged file, or a plain record (id 0, no tags).
@@ -80,9 +87,27 @@ private:
     QString m_folder;
     QList<Entry> m_entries;
     QHash<QString, FileRecord> m_tagged;
+    QHash<QString, QString> m_tagColors;        // lower-case tag -> "#RRGGBB"
     QHash<QString, DirSummary> m_dirSummaries;  // keyFor(child folder path) -> summary
     mutable QHash<QString, QIcon> m_icons;
     QFileIconProvider m_iconProvider;
+};
+
+// Sort + tag filter of the Browse listing. Changing the filter only hides rows
+// (the folder is not read again). Call refilter() after the tagged files change.
+class FolderFilterProxy : public QSortFilterProxyModel {
+public:
+    explicit FolderFilterProxy(QObject* parent = nullptr);
+
+    TagFilter tagFilter() const { return m_filter; }
+    void setTagFilter(TagFilter filter);
+    void refilter() { invalidateFilter(); }
+
+protected:
+    bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override;
+
+private:
+    TagFilter m_filter = TagFilter::All;
 };
 
 }  // namespace tagnav

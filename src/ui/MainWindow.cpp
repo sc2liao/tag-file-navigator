@@ -5,9 +5,11 @@
 #include "LibraryDialog.h"
 #include "PreviewPane.h"
 #include "TagManagerDialog.h"
+#include "TagChips.h"
 #include "TagPickDialog.h"
 #include "core/Library.h"
 #include "core/LibraryManager.h"
+#include "core/ZipArchive.h"
 #include "core/platform.h"
 
 #include <QAction>
@@ -38,6 +40,7 @@
 #include <QProgressBar>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
 #include <QSortFilterProxyModel>
@@ -73,6 +76,15 @@ bool pathIsUnder(const QString& path, const QString& dir) {
         return false;
     return path.size() == dir.size() || dir.endsWith(QLatin1Char('/')) ||
            path.at(dir.size()) == QLatin1Char('/');
+}
+
+// Tag name -> colour, for the chips and swatches (lower-case keys).
+QHash<QString, QString> colorMapOf(const QList<TagInfo>& tags) {
+    QHash<QString, QString> colors;
+    for (const TagInfo& t : tags)
+        if (!t.color.isEmpty())
+            colors.insert(t.name.toLower(), t.color);
+    return colors;
 }
 
 // In-place rename editor that pre-selects the name without the extension, like Explorer.
@@ -149,6 +161,7 @@ void MainWindow::buildUi() {
     m_view->setColumnWidth(FileTableModel::Folder, 260);
     m_view->setColumnWidth(FileTableModel::Size, 80);
     m_view->setColumnWidth(FileTableModel::Modified, 130);
+    m_view->setItemDelegateForColumn(FileTableModel::Tags, new TagChipDelegate(m_view));
     applySelectionStyle(m_view);
     v->addWidget(m_view, 1);
 
@@ -363,12 +376,14 @@ void MainWindow::onTags(const QList<TagInfo>& tags) {
             item->setData(Qt::UserRole, t.name);
             item->setData(Qt::UserRole + 1, t.count);
             item->setData(Qt::UserRole + 2, off);
+            item->setData(Qt::UserRole + 3, t.color);
             updateTagItem(item);
             if (on || off)
                 ++stillActive;
         }
     }
     m_tagCount = static_cast<int>(tags.size());
+    applyTagColors(tags);
     applyTagSearch();
     // A ticked or excluded tag can vanish (last file untagged, library offline): re-run the query.
     if (stillActive != checked.size() + excluded.size())
@@ -376,10 +391,17 @@ void MainWindow::onTags(const QList<TagInfo>& tags) {
     updateStatus();
 }
 
+void MainWindow::applyTagColors(const QList<TagInfo>& tags) {
+    const QHash<QString, QString> colors = colorMapOf(tags);
+    m_model->setTagColors(colors);
+    m_folderModel->setTagColors(colors);
+}
+
 void MainWindow::updateTagItem(QListWidgetItem* item) {
     const QSignalBlocker blocker(m_tagList);
     const QString name = item->data(Qt::UserRole).toString();
     const int count = item->data(Qt::UserRole + 1).toInt();
+    item->setIcon(tagchips::swatch(item->data(Qt::UserRole + 3).toString()));
     if (item->data(Qt::UserRole + 2).toBool()) {
         item->setText(tr("NOT  %1  (%2)").arg(name).arg(count));
         item->setForeground(QBrush(QColor(0xc6, 0x28, 0x28)));
@@ -442,6 +464,10 @@ void MainWindow::showTagListMenu(const QPoint& pos) {
             triggerQuery();
         });
         neither->setEnabled(on || off);
+        menu.addSeparator();
+        QMenu* colorMenu = menu.addMenu(tr("Color"));
+        tagchips::addColorActions(colorMenu, item->data(Qt::UserRole + 3).toString(),
+                                  [this, name](const QString& color) { setTagColorFor(name, color); });
         menu.addSeparator();
         menu.addAction(tr("Rename tag…"), this, [this, name] {
             QStringList existing;
@@ -830,6 +856,30 @@ void MainWindow::renameTags(const QStringList& fromIn, const QString& toIn) {
                                      .arg(offline.join(QStringLiteral(", "))));
 }
 
+void MainWindow::setTagColorFor(const QString& name, const QString& color) {
+    QString previous;
+    for (const TagInfo& t : m_manager->mergedTags())
+        if (t.name.compare(name, Qt::CaseInsensitive) == 0)
+            previous = t.color;
+    if (previous.compare(color, Qt::CaseInsensitive) == 0)
+        return;
+
+    UndoStep step;
+    step.kind = UndoStep::TagColor;
+    step.from = name;
+    step.to = previous;  // what undo puts back
+    step.text = color.isEmpty() ? tr("Remove color of \"%1\"").arg(name)
+                                : tr("Change color of \"%1\"").arg(name);
+    const QStringList offline = m_manager->setTagColor(name, color);
+    pushUndo(step);
+    statusBar()->showMessage(step.text, 5000);
+    if (!offline.isEmpty())
+        QMessageBox::information(this, tr("Tags"),
+                                 tr("These libraries are not connected and were not changed:\n%1\n\n"
+                                    "Do the same again when they are connected.")
+                                     .arg(offline.join(QStringLiteral(", "))));
+}
+
 void MainWindow::deleteTags(const QStringList& names) {
     if (names.isEmpty())
         return;
@@ -946,6 +996,7 @@ void MainWindow::tagPaths(const QStringList& paths) {
     TagPickDialog dlg(tr("Add tags"),
                       tr("Tag %1 file(s). Check existing tags and/or type new ones:").arg(accepted.size()),
                       m_manager->knownTags(), true, this);
+    dlg.setTagColors(colorMapOf(m_manager->mergedTags()));
     if (dlg.exec() != QDialog::Accepted)
         return;
     const QStringList tags = dlg.selectedTags();
@@ -1027,6 +1078,7 @@ void MainWindow::untagSelected() {
 
     TagPickDialog dlg(tr("Remove tags"), tr("Remove the checked tags from %1 file(s):").arg(sel.size()),
                       present, false, this);
+    dlg.setTagColors(colorMapOf(m_manager->mergedTags()));
     if (dlg.exec() != QDialog::Accepted)
         return;
     const QStringList tags = dlg.selectedTags();
@@ -1263,18 +1315,161 @@ void MainWindow::showCurrentInExplorer() {
 }
 
 void MainWindow::copyCurrentPath() {
-    const QList<FileRecord> sel = selectedRecords();
-    if (!sel.isEmpty())
-        QApplication::clipboard()->setText(QDir::toNativeSeparators(sel.first().absPath));
+    // Every selected file, one path per line.
+    QStringList lines;
+    for (const FileRecord& r : selectedRecords())
+        lines << QDir::toNativeSeparators(r.absPath);
+    if (lines.isEmpty())
+        return;
+    QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+    statusBar()->showMessage(tr("%n path(s) copied", nullptr, static_cast<int>(lines.size())), 3000);
+}
+
+// The paths of the selection, or of every result. Missing files are left out.
+QStringList MainWindow::resultPaths(bool allResults) const {
+    QStringList out;
+    if (allResults) {
+        for (int i = 0; i < m_model->rowCount(); ++i) {
+            const FileRecord& r = m_model->at(i);
+            if (!r.missing)
+                out << QDir::cleanPath(r.absPath);
+        }
+    } else {
+        for (const FileRecord& r : selectedTaggedRecords())
+            if (!r.missing)
+                out << QDir::cleanPath(r.absPath);
+    }
+    return out;
+}
+
+void MainWindow::copyResultPaths(bool allResults) {
+    QStringList lines;
+    for (const QString& p : resultPaths(allResults))
+        lines << QDir::toNativeSeparators(p);
+    if (lines.isEmpty()) {
+        statusBar()->showMessage(tr("No files to copy the paths of."), 4000);
+        return;
+    }
+    QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+    statusBar()->showMessage(tr("%n path(s) copied", nullptr, static_cast<int>(lines.size())), 4000);
+}
+
+void MainWindow::copyResultsToFolder(bool allResults) {
+    const QStringList paths = resultPaths(allResults);
+    if (paths.isEmpty()) {
+        statusBar()->showMessage(tr("No files to copy."), 4000);
+        return;
+    }
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, tr("Copy %n file(s) to folder", nullptr, static_cast<int>(paths.size())));
+    if (!dir.isEmpty())
+        runFileOp(platform::FileOp::Copy, paths, dir);  // same as Copy in the Browse tab
+}
+
+void MainWindow::zipResults(bool allResults) {
+    const QStringList paths = resultPaths(allResults);
+    if (paths.isEmpty()) {
+        statusBar()->showMessage(tr("No files to zip."), 4000);
+        return;
+    }
+    // Suggest the checked tag(s) as the name.
+    QString base = checkedTags().join(QLatin1Char('-'));
+    if (base.isEmpty())
+        base = tr("tagged-files");
+    base.replace(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|]")), QStringLiteral("_"));
+    QString zip = QFileDialog::getSaveFileName(this, tr("Save zip file"),
+                                               QDir::homePath() + QLatin1Char('/') + base + QStringLiteral(".zip"),
+                                               tr("Zip archives (*.zip)"));
+    if (zip.isEmpty())
+        return;
+    if (!zip.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive))
+        zip += QStringLiteral(".zip");
+    zipFiles(paths, zip);
+}
+
+// Writes the archive on a helper thread while a progress window shows the count.
+void MainWindow::zipFiles(const QStringList& paths, const QString& zipPath) {
+    std::atomic<bool> stop{false};
+    std::atomic<bool> finished{false};
+    std::atomic<int> done{0};
+    ZipResult result;
+
+    QThread* worker = QThread::create([&] {
+        result = writeZip(zipPath, paths, &stop, &done);
+        finished = true;
+    });
+
+    QProgressDialog dlg(tr("Zipping files…"), tr("Cancel"), 0, static_cast<int>(paths.size()), this);
+    dlg.setWindowTitle(tr("Zip files"));
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.setMinimumDuration(400);  // small zips finish without a window flashing up
+    dlg.setAutoClose(false);
+    dlg.setAutoReset(false);
+
+    QEventLoop loop;
+    QTimer poll;
+    poll.setInterval(100);
+    connect(&poll, &QTimer::timeout, &loop, [&] {
+        dlg.setValue(done.load());
+        if (dlg.wasCanceled())
+            stop = true;
+        if (finished)
+            loop.quit();
+    });
+    poll.start();
+    worker->start();
+    loop.exec();
+    worker->wait();
+    delete worker;
+    dlg.close();
+
+    if (!result.error.isEmpty()) {
+        QMessageBox::warning(this, tr("Zip files"), result.error);
+        return;
+    }
+    if (result.cancelled) {
+        statusBar()->showMessage(tr("Zip cancelled. No file was written."), 5000);
+        return;
+    }
+    statusBar()->showMessage(tr("Zipped %n file(s) to %1", nullptr, result.added)
+                                 .arg(QDir::toNativeSeparators(zipPath)),
+                             8000);
+    if (!result.skipped.isEmpty()) {
+        QStringList shown = result.skipped.mid(0, 15);
+        if (result.skipped.size() > 15)
+            shown << tr("…and %n more", nullptr, static_cast<int>(result.skipped.size()) - 15);
+        QMessageBox::information(
+            this, tr("Zip files"),
+            tr("%n file(s) were left out of the zip:\n\n%1", nullptr,
+               static_cast<int>(result.skipped.size()))
+                .arg(shown.join(QLatin1Char('\n'))));
+    }
 }
 
 void MainWindow::showContextMenu(const QPoint& pos) {
-    if (!m_view->indexAt(pos).isValid())
+    const QModelIndex clicked = m_view->indexAt(pos);
+    if (!clicked.isValid())
         return;
+    if (!m_view->selectionModel()->isRowSelected(clicked.row(), QModelIndex()))
+        m_view->selectionModel()->select(clicked, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+
+    const int selected = static_cast<int>(m_view->selectionModel()->selectedRows().size());
+    const int results = m_proxy->rowCount();
     QMenu menu(this);
     menu.addAction(tr("Open"), this, &MainWindow::openCurrent);
     menu.addAction(tr("Show in Explorer"), this, &MainWindow::showCurrentInExplorer);
-    menu.addAction(tr("Copy path"), this, &MainWindow::copyCurrentPath);
+    menu.addSeparator();
+    menu.addAction(selected > 1 ? tr("Copy %n path(s)", nullptr, selected) : tr("Copy path"), this,
+                   &MainWindow::copyCurrentPath);
+    menu.addAction(tr("Copy paths of all %n result(s)", nullptr, results), this,
+                   [this] { copyResultPaths(true); });
+    menu.addSeparator();
+    menu.addAction(tr("Copy %n selected file(s) to folder…", nullptr, selected), this,
+                   [this] { copyResultsToFolder(false); });
+    menu.addAction(tr("Copy all %n result(s) to folder…", nullptr, results), this,
+                   [this] { copyResultsToFolder(true); });
+    menu.addAction(tr("Zip %n selected file(s)…", nullptr, selected), this, [this] { zipResults(false); });
+    menu.addAction(tr("Zip all %n result(s)…", nullptr, results), this, [this] { zipResults(true); });
     menu.addSeparator();
     menu.addAction(tr("Add tags…"), this, &MainWindow::tagSelected);
     menu.addAction(tr("Remove tags…"), this, &MainWindow::untagSelected);
@@ -1336,6 +1531,13 @@ QWidget* MainWindow::buildBrowseTab() {
     bar->addWidget(m_pathEdit, 1);
     bar->addWidget(browse);
     bar->addWidget(refresh);
+    m_browseFilter = new QComboBox(page);
+    m_browseFilter->addItem(tr("All files"), static_cast<int>(TagFilter::All));
+    m_browseFilter->addItem(tr("Untagged only"), static_cast<int>(TagFilter::Untagged));
+    m_browseFilter->addItem(tr("Tagged only"), static_cast<int>(TagFilter::Tagged));
+    m_browseFilter->setToolTip(tr("Untagged only: work through a folder until every file has tags. "
+                                  "Folders are always shown."));
+    bar->addWidget(m_browseFilter);
     v->addLayout(bar);
 
     auto* driveMenu = new QMenu(drives);
@@ -1350,7 +1552,7 @@ QWidget* MainWindow::buildBrowseTab() {
     });
 
     m_folderModel = new FolderModel(this);
-    m_folderProxy = new QSortFilterProxyModel(this);
+    m_folderProxy = new FolderFilterProxy(this);
     m_folderProxy->setSourceModel(m_folderModel);
     m_folderProxy->setSortRole(Qt::UserRole);
 
@@ -1372,6 +1574,7 @@ QWidget* MainWindow::buildBrowseTab() {
     m_folderView->setColumnWidth(FolderModel::Modified, 130);
     applySelectionStyle(m_folderView);
     m_folderView->setItemDelegateForColumn(FolderModel::Name, new RenameDelegate(m_folderView));
+    m_folderView->setItemDelegateForColumn(FolderModel::Tags, new TagChipDelegate(m_folderView));
     // Drag rows onto a folder row to move them (hold Ctrl to copy).
     m_folderView->setDragEnabled(true);
     m_folderView->setAcceptDrops(true);
@@ -1401,6 +1604,16 @@ QWidget* MainWindow::buildBrowseTab() {
                     runFileOp(copy ? platform::FileOp::Copy : platform::FileOp::Move, paths, dest);
                 });
             });
+
+    // Tag filter, remembered between runs. Changing it hides rows; nothing is re-read.
+    const int savedFilter = appSettings().value(QStringLiteral("browse/tagFilter"), 0).toInt();
+    m_browseFilter->setCurrentIndex(qBound(0, savedFilter, m_browseFilter->count() - 1));
+    m_folderProxy->setTagFilter(static_cast<TagFilter>(m_browseFilter->currentData().toInt()));
+    connect(m_browseFilter, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+        const auto filter = static_cast<TagFilter>(m_browseFilter->currentData().toInt());
+        m_folderProxy->setTagFilter(filter);
+        appSettings().setValue(QStringLiteral("browse/tagFilter"), static_cast<int>(filter));
+    });
 
     connect(up, &QPushButton::clicked, this, &MainWindow::goUp);
     connect(browse, &QPushButton::clicked, this, &MainWindow::chooseFolder);
@@ -1722,6 +1935,9 @@ void MainWindow::undo() {
         m_manager->removeTagsByPath(step.pathTags);
         m_manager->restoreTags(step.pathTags2);
         break;
+    case UndoStep::TagColor:
+        m_manager->setTagColor(step.from, step.to);
+        break;
     case UndoStep::TagRespelled: {
         m_manager->renameTag(step.to, step.from);
         for (int i = 0; i < m_tagList->count(); ++i) {
@@ -1834,8 +2050,9 @@ void MainWindow::onAllFiles(const QList<FileRecord>& rows) {
     map.reserve(rows.size());
     for (const FileRecord& r : rows)
         map.insert(FolderModel::keyFor(r.absPath), r);
-    m_folderModel->setTagged(map);
-    onSelectionChanged();  // refresh the preview's tag list
+    m_folderModel->setTagged(std::move(map));
+    m_folderProxy->refilter();  // the untagged / tagged filter depends on this set
+    onSelectionChanged();       // refresh the preview's tag list
 }
 
 // ---------------------------------------------------------------------------

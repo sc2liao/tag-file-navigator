@@ -24,6 +24,7 @@ struct FileRecord {
 struct TagInfo {
     QString name;
     int count = 0;
+    QString color;  // "#RRGGBB", or empty for no color
 };
 
 enum class MatchMode { All, Any };

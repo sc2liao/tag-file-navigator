@@ -1,4 +1,5 @@
 #include "core/LibraryDb.h"
+#include "core/ZipArchive.h"
 #include "core/platform.h"
 
 #include <QDir>
@@ -50,6 +51,9 @@ private slots:
     void renameAndMergeTags();
     void deleteTagEverywhere();
     void autoRelinkFindsMovedFiles();
+    void tagColors();
+    void migratesVersion1Library();
+    void zipWriterStoresFiles();
 };
 
 void TestLibraryDb::tagAndQuery() {
@@ -450,6 +454,151 @@ void TestLibraryDb::autoRelinkFindsMovedFiles() {
     QVERIFY(QFile::remove(d));
     QCOMPARE(db.checkFiles(&err), 1);
     QCOMPARE(db.autoRelink(&err), 0);
+}
+
+void TestLibraryDb::tagColors() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "2");
+    LibraryDb db("t_colors");
+    QString err;
+    QVERIFY(db.open(tmp.path() + "/lib.db", true, &err));
+    QVERIFY(db.addTags({a}, {"Invoice"}, &err));
+    QVERIFY(db.addTags({b}, {"invoices", "bill"}, &err));
+
+    auto colorOf = [&](const QString& name) {
+        for (const TagInfo& t : db.allTags(&err))
+            if (t.name.compare(name, Qt::CaseInsensitive) == 0)
+                return t.color;
+        return QStringLiteral("<none>");
+    };
+
+    QCOMPARE(colorOf("Invoice"), QString());
+    QCOMPARE(db.setTagColor("invoice", "#E53935", &err), 1);  // names are case-insensitive
+    QCOMPARE(colorOf("Invoice"), QString("#E53935"));
+    QCOMPARE(db.setTagColor("missing", "#000000", &err), 0);  // not in this library
+    QCOMPARE(db.setTagColor("bill", "red", &err), -1);        // must be #RRGGBB
+    QVERIFY(!err.isEmpty());
+
+    // Renaming keeps the colour.
+    QCOMPARE(db.renameTag("Invoice", "Receipt", &err), 1);
+    QCOMPARE(colorOf("Receipt"), QString("#E53935"));
+
+    // Merging: the surviving tag keeps its colour; with none, it takes the old one's.
+    QCOMPARE(db.setTagColor("bill", "#1E88E5", &err), 1);
+    QCOMPARE(db.renameTag("bill", "Receipt", &err), 1);
+    QCOMPARE(colorOf("Receipt"), QString("#E53935"));
+    QCOMPARE(db.renameTag("invoices", "Paid", &err), 1);
+    QCOMPARE(colorOf("Paid"), QString());
+    QCOMPARE(db.setTagColor("paid", "", &err), 1);  // "" clears the colour
+    QCOMPARE(colorOf("Paid"), QString());
+}
+
+void TestLibraryDb::migratesVersion1Library() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString dbPath = tmp.path() + "/old.db";
+    {
+        // A library exactly as version 1 of the program wrote it (no tags.color).
+        QSqlDatabase d = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), "t_v1_make");
+        d.setDatabaseName(dbPath);
+        QVERIFY(d.open());
+        QSqlQuery q(d);
+        const QStringList ddl = {
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)",
+            "CREATE TABLE files(id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT NOT NULL UNIQUE "
+            "COLLATE NOCASE, name TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, mtime INTEGER NOT "
+            "NULL DEFAULT 0, file_key TEXT, missing INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE tags(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE "
+            "COLLATE NOCASE)",
+            "CREATE TABLE file_tags(file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, "
+            "tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY(file_id, "
+            "tag_id)) WITHOUT ROWID",
+            "INSERT INTO meta VALUES('app','tagnav')",
+            "INSERT INTO meta VALUES('schema_version','1')",
+            "INSERT INTO files(rel_path, name) VALUES('a.txt','a.txt')",
+            "INSERT INTO tags(name) VALUES('old')",
+            "INSERT INTO file_tags VALUES(1,1)",
+        };
+        for (const QString& sql : ddl)
+            QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("t_v1_make"));
+
+    LibraryDb db("t_v1_open");
+    QString err;
+    QVERIFY2(db.open(dbPath, false, &err), qPrintable(err));
+    const QList<TagInfo> tags = db.allTags(&err);
+    QCOMPARE(int(tags.size()), 1);
+    QCOMPARE(tags.first().name, QString("old"));
+    QVERIFY(tags.first().color.isEmpty());
+    QCOMPARE(db.setTagColor("old", "#43A047", &err), 1);
+    QCOMPARE(db.allTags(&err).first().color, QString("#43A047"));
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"a.txt"}));
+    db.close();
+}
+
+void TestLibraryDb::zipWriterStoresFiles() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "src/a.txt", "hello zip");
+    const QString b = makeFile(tmp.path(), "src/sub/a.txt", "second, same name");
+    const QString c = makeFile(tmp.path(), "src/empty.bin", "");
+    const QString zip = tmp.path() + "/out.zip";
+
+    const ZipResult r = writeZip(zip, {a, b, c, tmp.path() + "/src/missing.txt"});
+    QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
+    QCOMPARE(r.added, 3);
+    QCOMPARE(r.skipped.size(), 1);
+    QVERIFY(!QFile::exists(zip + ".part"));
+
+    // Read the archive back with the ZIP structure: end record, central directory, local headers.
+    QFile f(zip);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const QByteArray data = f.readAll();
+    auto u16 = [&](int at) {
+        return quint16(quint8(data[at])) | (quint16(quint8(data[at + 1])) << 8);
+    };
+    auto u32 = [&](int at) { return quint32(u16(at)) | (quint32(u16(at + 2)) << 16); };
+    auto crcOf = [](const QByteArray& bytes) {
+        quint32 crc = 0xFFFFFFFFu;
+        for (char ch : bytes) {
+            crc ^= quint8(ch);
+            for (int k = 0; k < 8; ++k)
+                crc = (crc & 1) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+        }
+        return ~crc;
+    };
+
+    QVERIFY(data.size() > 22);
+    const int end = data.size() - 22;
+    QCOMPARE(u32(end), 0x06054b50u);
+    const int count = u16(end + 10);
+    QCOMPARE(count, 3);
+    int p = int(u32(end + 16));  // central directory offset
+
+    const QStringList wantNames = {"a.txt", "a (2).txt", "empty.bin"};
+    const QList<QByteArray> wantData = {"hello zip", "second, same name", ""};
+    for (int i = 0; i < count; ++i) {
+        QCOMPARE(u32(p), 0x02014b50u);
+        const quint32 crc = u32(p + 16);
+        const int size = int(u32(p + 24));
+        const int nameLen = u16(p + 28);
+        const int localAt = int(u32(p + 42));
+        QCOMPARE(QString::fromUtf8(data.mid(p + 46, nameLen)), wantNames.at(i));
+
+        QCOMPARE(u32(localAt), 0x04034b50u);
+        QCOMPARE(u32(localAt + 14), crc);
+        const int dataAt = localAt + 30 + u16(localAt + 26) + u16(localAt + 28);
+        const QByteArray body = data.mid(dataAt, size);
+        QCOMPARE(body, wantData.at(i));
+        QCOMPARE(crcOf(body), crc);
+        p += 46 + nameLen + u16(p + 30) + u16(p + 32);
+    }
+
+    // A failed run leaves no archive behind.
+    QVERIFY(writeZip(tmp.path() + "/none.zip", {tmp.path() + "/src/missing.txt"}).error.size() > 0);
+    QVERIFY(!QFile::exists(tmp.path() + "/none.zip"));
+    QVERIFY(!QFile::exists(tmp.path() + "/none.zip.part"));
 }
 
 QTEST_GUILESS_MAIN(TestLibraryDb)

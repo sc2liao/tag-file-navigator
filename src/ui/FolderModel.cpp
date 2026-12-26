@@ -11,6 +11,10 @@
 #include <QLocale>
 #include <QMimeData>
 
+#include "TagChips.h"
+
+#include <utility>
+
 namespace tagnav {
 
 namespace {
@@ -23,6 +27,29 @@ FolderModel::FolderModel(QObject* parent) : QAbstractTableModel(parent) {}
 
 QString FolderModel::keyFor(const QString& path) {
     return QDir::cleanPath(path).toLower();
+}
+
+FolderFilterProxy::FolderFilterProxy(QObject* parent) : QSortFilterProxyModel(parent) {}
+
+void FolderFilterProxy::setTagFilter(TagFilter filter) {
+    if (m_filter == filter)
+        return;
+    m_filter = filter;
+    invalidateFilter();
+}
+
+bool FolderFilterProxy::filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const {
+    Q_UNUSED(sourceParent);
+    if (m_filter == TagFilter::All)
+        return true;
+    const auto* model = qobject_cast<const FolderModel*>(sourceModel());
+    if (!model || sourceRow < 0 || sourceRow >= model->rowCount())
+        return true;
+    const FolderModel::Entry& e = model->entryAt(sourceRow);
+    if (e.isDir)
+        return true;  // folders stay, so the user can still navigate
+    const bool tagged = model->isTagged(e);
+    return m_filter == TagFilter::Tagged ? tagged : !tagged;
 }
 
 bool FolderModel::setFolder(const QString& dirIn) {
@@ -58,11 +85,21 @@ void FolderModel::refresh() {
         setFolder(dir);
 }
 
-void FolderModel::setTagged(const QHash<QString, FileRecord>& tagged) {
-    m_tagged = tagged;
+void FolderModel::setTagged(QHash<QString, FileRecord> tagged) {
+    m_tagged = std::move(tagged);  // moved, not copied: this can be many thousands of files
     rebuildDirSummaries();
     if (!m_entries.isEmpty())
         emit dataChanged(index(0, Tags), index(static_cast<int>(m_entries.size()) - 1, Tags));
+}
+
+void FolderModel::setTagColors(const QHash<QString, QString>& colors) {
+    m_tagColors = colors;
+    if (!m_entries.isEmpty())
+        emit dataChanged(index(0, Tags), index(static_cast<int>(m_entries.size()) - 1, Tags));
+}
+
+bool FolderModel::isTagged(const Entry& entry) const {
+    return !entry.isDir && m_tagged.contains(keyFor(entry.absPath));
 }
 
 FileRecord FolderModel::recordFor(const Entry& entry) const {
@@ -213,6 +250,10 @@ QVariant FolderModel::data(const QModelIndex& index, int role) const {
     case Qt::DecorationRole:
         if (index.column() == Name)
             return iconFor(e);
+        break;
+    case tagchips::ChipsRole:
+        if (index.column() == Tags && !e.isDir)
+            return tagchips::chipsFor(tagsOf(e), m_tagColors);
         break;
     case Qt::TextAlignmentRole:
         if (index.column() == Size)

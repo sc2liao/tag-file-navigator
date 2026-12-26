@@ -391,10 +391,13 @@ QList<TagInfo> LibraryManager::mergedTags() const {
         for (const TagInfo& t : m_tags.value(lib->id())) {
             const QString key = t.name.toLower();
             auto it = merged.find(key);
-            if (it == merged.end())
+            if (it == merged.end()) {
                 merged.insert(key, t);
-            else
+            } else {
                 it->count += t.count;
+                if (it->color.isEmpty())
+                    it->color = t.color;  // the first library that has a colour wins
+            }
         }
     }
     QList<TagInfo> list = merged.values();
@@ -620,6 +623,13 @@ QStringList LibraryManager::deleteTag(const QString& name) {
     for (Library* lib : std::as_const(m_libs))
         if (lib->state() == Library::State::Online)
             lib->deleteTag(name);
+    return offlineNames();
+}
+
+QStringList LibraryManager::setTagColor(const QString& name, const QString& color) {
+    for (Library* lib : std::as_const(m_libs))
+        if (lib->state() == Library::State::Online)
+            lib->setTagColor(name, color);
     return offlineNames();
 }
 

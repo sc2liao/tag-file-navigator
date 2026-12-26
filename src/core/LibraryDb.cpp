@@ -38,6 +38,23 @@ QVariant nullableText(const QString& s) {
     return s.isEmpty() ? QVariant(QMetaType(QMetaType::QString)) : QVariant(s);
 }
 
+// Empty (no colour) or "#RRGGBB".
+bool isValidColor(const QString& c) {
+    if (c.isEmpty())
+        return true;
+    if (c.size() != 7 || c.at(0) != QLatin1Char('#'))
+        return false;
+    for (int i = 1; i < 7; ++i) {
+        const QChar h = c.at(i);
+        const bool hex = (h >= QLatin1Char('0') && h <= QLatin1Char('9')) ||
+                         (h >= QLatin1Char('a') && h <= QLatin1Char('f')) ||
+                         (h >= QLatin1Char('A') && h <= QLatin1Char('F'));
+        if (!hex)
+            return false;
+    }
+    return true;
+}
+
 QString escapeLike(const QString& s) {
     QString out;
     out.reserve(s.size());
@@ -221,7 +238,8 @@ bool LibraryDb::ensureSchema(bool create, QString* err) {
             QStringLiteral("CREATE INDEX IF NOT EXISTS idx_files_name ON files(name COLLATE NOCASE)"),
             QStringLiteral("CREATE TABLE IF NOT EXISTS tags("
                            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                           " name TEXT NOT NULL UNIQUE COLLATE NOCASE)"),
+                           " name TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+                           " color TEXT NOT NULL DEFAULT '')"),
             QStringLiteral("CREATE TABLE IF NOT EXISTS file_tags("
                            " file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,"
                            " tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,"
@@ -252,11 +270,32 @@ bool LibraryDb::ensureSchema(bool create, QString* err) {
         setErr(err, QStringLiteral("Library has no schema version."));
         return false;
     }
-    if (v.value(0).toInt() > kSchemaVersion) {
+    const int version = v.value(0).toInt();
+    if (version > kSchemaVersion) {
         setErr(err, QStringLiteral("Library was created by a newer version of Tag Navigator."));
         return false;
     }
-    // Future schema upgrades (e.g. adding an FTS5 table) go here, keyed on the version.
+    // Upgrades, keyed on the version. Each one is a single short transaction.
+    if (version < 2) {
+        QSqlDatabase d = db();
+        if (!d.transaction()) {
+            noteError(d.lastError());
+            setErr(err, d.lastError().text());
+            return false;
+        }
+        if (!exec(QStringLiteral("ALTER TABLE tags ADD COLUMN color TEXT NOT NULL DEFAULT ''"), err) ||
+            !exec(QStringLiteral("UPDATE meta SET value='2' WHERE key='schema_version'"), err)) {
+            d.rollback();
+            return false;
+        }
+        if (!d.commit()) {
+            noteError(d.lastError());
+            setErr(err, d.lastError().text());
+            d.rollback();
+            return false;
+        }
+    }
+    // Future upgrades (e.g. an FTS5 table) go here as "if (version < 3) ...".
     return true;
 }
 
@@ -564,13 +603,20 @@ int LibraryDb::renameTag(const QString& fromIn, const QString& toIn, QString* er
             return abort(up);
     } else {
         // Merge into the existing tag, then drop the old one (its links cascade).
-        QSqlQuery move(d), drop(d);
+        QSqlQuery move(d), drop(d), adopt(d);
         move.prepare(QStringLiteral("INSERT OR IGNORE INTO file_tags(file_id, tag_id) "
                                     "SELECT file_id, ? FROM file_tags WHERE tag_id=?"));
         move.addBindValue(toId);
         move.addBindValue(fromId);
         if (!move.exec())
             return abort(move);
+        // The surviving tag keeps its colour; if it has none, it takes the old one's.
+        adopt.prepare(QStringLiteral("UPDATE tags SET color=(SELECT color FROM tags WHERE id=?) "
+                                     "WHERE id=? AND color=''"));
+        adopt.addBindValue(fromId);
+        adopt.addBindValue(toId);
+        if (!adopt.exec())
+            return abort(adopt);
         drop.prepare(QStringLiteral("DELETE FROM tags WHERE id=?"));
         drop.addBindValue(fromId);
         if (!drop.exec())
@@ -583,6 +629,24 @@ int LibraryDb::renameTag(const QString& fromIn, const QString& toIn, QString* er
         return -1;
     }
     return files;
+}
+
+int LibraryDb::setTagColor(const QString& nameIn, const QString& colorIn, QString* err) {
+    const QString name = nameIn.simplified();
+    const QString color = colorIn.trimmed();
+    if (!isValidColor(color)) {
+        setErr(err, QStringLiteral("A tag colour must look like #RRGGBB."));
+        return -1;
+    }
+    QSqlQuery q(db());
+    q.prepare(QStringLiteral("UPDATE tags SET color=? WHERE name=?"));  // name is NOCASE
+    q.addBindValue(color);
+    q.addBindValue(name);
+    if (!q.exec()) {
+        fail(q, err);
+        return -1;
+    }
+    return q.numRowsAffected();
 }
 
 int LibraryDb::deleteTag(const QString& nameIn, QString* err) {
@@ -634,14 +698,14 @@ int LibraryDb::deleteTag(const QString& nameIn, QString* err) {
 QList<TagInfo> LibraryDb::allTags(QString* err) {
     QList<TagInfo> out;
     QSqlQuery q(db());
-    if (!q.exec(QStringLiteral("SELECT t.name, COUNT(ft.file_id) FROM tags t "
+    if (!q.exec(QStringLiteral("SELECT t.name, COUNT(ft.file_id), t.color FROM tags t "
                                "LEFT JOIN file_tags ft ON ft.tag_id = t.id "
                                "GROUP BY t.id ORDER BY t.name COLLATE NOCASE"))) {
         fail(q, err);
         return out;
     }
     while (q.next())
-        out.append({q.value(0).toString(), q.value(1).toInt()});
+        out.append({q.value(0).toString(), q.value(1).toInt(), q.value(2).toString()});
     return out;
 }
 

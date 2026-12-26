@@ -6,6 +6,8 @@
 #include <QFileInfo>
 #include <QLocale>
 
+#include "TagChips.h"
+
 namespace tagnav {
 
 FileTableModel::FileTableModel(QObject* parent) : QAbstractTableModel(parent) {}
@@ -14,6 +16,12 @@ void FileTableModel::setRows(const QList<FileRecord>& rows) {
     beginResetModel();
     m_rows = rows;
     endResetModel();
+}
+
+void FileTableModel::setTagColors(const QHash<QString, QString>& colors) {
+    m_tagColors = colors;
+    if (!m_rows.isEmpty())
+        emit dataChanged(index(0, Tags), index(static_cast<int>(m_rows.size()) - 1, Tags));
 }
 
 int FileTableModel::rowCount(const QModelIndex& parent) const {
@@ -66,6 +74,10 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const {
     case Qt::ForegroundRole:
         if (r.missing)
             return QBrush(Qt::gray);
+        break;
+    case tagchips::ChipsRole:
+        if (index.column() == Tags)
+            return tagchips::chipsFor(r.tags, m_tagColors);
         break;
     case Qt::ToolTipRole:
         return QDir::toNativeSeparators(r.absPath);

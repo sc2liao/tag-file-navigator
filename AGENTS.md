@@ -61,8 +61,9 @@ src/core/DriveWatcher.*    WM_DEVICECHANGE (debounced) + 5 s poll.
 src/core/platform.*        Win32: volume serial, NTFS file id, show in Explorer. Neutral stubs elsewhere.
 src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation) + "Open with" dialog.
                            Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
-src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel, PreviewPane, TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder).
-tests/test_librarydb.cpp   Database-layer tests.
+src/core/ZipArchive.*      Stored (uncompressed) ZIP writer for "Zip selected / all results". No dependency.
+src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel (+ FolderFilterProxy), PreviewPane, TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder), TagChips (tag colours, swatches, chip delegate).
+tests/test_librarydb.cpp   Database-layer tests (+ migration from schema 1, tag colours, zip round trip).
 build_local.ps1            One-step local MinGW build.
 ```
 
@@ -103,7 +104,8 @@ build_local.ps1            One-step local MinGW build.
 - No JSON import: the only JSON is the automatic backup of local libraries (`%APPDATA%/TagNavigator/backups`),
   a readable copy for manual recovery. USB libraries need none (the db travels with the drive).
 - Preview supports images only (next: PDF via `QPdfView`, text, video via `QMediaPlayer`).
-- Image preview and `GetVolumeInformation` run on the UI thread.
+- Image decoding runs on a worker thread (`PreviewPane::startDecode`, 120 ms debounce, results for an
+  older selection are dropped). Metadata text and `GetVolumeInformation` are still on the UI thread.
 - Browse-tab file operations run the shell's IFileOperation on the UI thread (the shell shows its own
   progress window; the main window does not repaint during a long cross-drive move).
 - Files moved/renamed outside the app are found again automatically (`LibraryWorker::autoMaintain` =
@@ -115,6 +117,16 @@ build_local.ps1            One-step local MinGW build.
   match still need *Re-link missing files*.
 - Search: ticked tags = must have (AND/OR), excluded tags (right-click, `QueryParams::excludeTags`) =
   must NOT have. Saved searches live in the per-computer settings (`savedSearches` array).
+- Tag colours (schema v2, `tags.color` = "#RRGGBB" or ""): tag-list right-click > Color, palette only.
+  Shown as swatches in the tag lists and as coloured chips in the Tags columns (`TagChipDelegate`).
+  A merge keeps the surviving tag's colour, or takes the old one's if it had none. Undo via
+  `UndoStep::TagColor`. Colours are not in the JSON backup.
+- Browse tab "All files / Untagged only / Tagged only" (`FolderFilterProxy`): hides files only, folders
+  always stay. Changing it does not re-read the folder; `MainWindow::onAllFiles` calls `refilter()`.
+- Tagged tab right-click: copy path(s) (or of all results), copy selection / all results to a folder
+  (`runFileOp(Copy)`, so tags follow the copies, as in Browse), zip selection / all results
+  (`writeZip` in `core/ZipArchive.*`: stored entries, 4 GB / 65535-file limits, runs on a helper thread
+  with a Cancel dialog; writes `<name>.zip.part` then renames).
 - Tag manager (`TagManagerDialog`; Tags menu or tag-list right-click): rename / merge
   (`LibraryDb::renameTag`) and delete (`LibraryDb::deleteTag`) in every online library; offline
   libraries are reported, not queued. Undo via `UndoStep::TagsReplaced` / `TagRespelled` / `TagsRemoved`.
@@ -125,6 +137,9 @@ build_local.ps1            One-step local MinGW build.
 - Undo (Ctrl+Z, `MainWindow::undo`) covers file operations and tag edits made in this app, newest first,
   up to 30 steps, for this session only. No redo. Permanent delete cannot be undone.
 - If filename search becomes slow at scale, add SQLite FTS5 (needs a schema version bump).
+- Schema is v2 (tags.color). A library opened by this build is upgraded in place and then refused by
+  older builds ("created by a newer version"), including USB libraries used on other PCs. Update every
+  computer that shares a library. A read-only v1 database cannot be upgraded and goes Offline.
 
 ## Environment notes for AI tools
 

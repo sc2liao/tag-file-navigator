@@ -180,6 +180,19 @@ void LibraryWorker::deleteTag(QString name) {
         emit changed();
 }
 
+void LibraryWorker::setTagColor(QString name, QString color) {
+    if (!guard())
+        return;
+    QString err;
+    const int n = m_db.setTagColor(name, color, &err);
+    if (n < 0) {
+        fail(err);
+        return;
+    }
+    if (n > 0)
+        emit changed();
+}
+
 void LibraryWorker::autoMaintain(bool verbose) {
     if (!guard())
         return;
@@ -424,6 +437,10 @@ void Library::renameTag(const QString& from, const QString& to) {
 
 void Library::deleteTag(const QString& name) {
     post([w = m_worker, name] { w->deleteTag(name); });
+}
+
+void Library::setTagColor(const QString& name, const QString& color) {
+    post([w = m_worker, name, color] { w->setTagColor(name, color); });
 }
 
 void Library::autoMaintain(bool verbose) {
