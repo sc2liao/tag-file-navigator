@@ -234,7 +234,9 @@ bool LibraryDb::ensureSchema(bool create, QString* err) {
                            " size INTEGER NOT NULL DEFAULT 0,"
                            " mtime INTEGER NOT NULL DEFAULT 0,"
                            " file_key TEXT,"
-                           " missing INTEGER NOT NULL DEFAULT 0)"),
+                           " missing INTEGER NOT NULL DEFAULT 0,"
+                           " rating INTEGER NOT NULL DEFAULT 0,"
+                           " note TEXT NOT NULL DEFAULT '')"),
             QStringLiteral("CREATE INDEX IF NOT EXISTS idx_files_name ON files(name COLLATE NOCASE)"),
             QStringLiteral("CREATE TABLE IF NOT EXISTS tags("
                            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -295,7 +297,27 @@ bool LibraryDb::ensureSchema(bool create, QString* err) {
             return false;
         }
     }
-    // Future upgrades (e.g. an FTS5 table) go here as "if (version < 3) ...".
+    if (version < 3) {
+        QSqlDatabase d = db();
+        if (!d.transaction()) {
+            noteError(d.lastError());
+            setErr(err, d.lastError().text());
+            return false;
+        }
+        if (!exec(QStringLiteral("ALTER TABLE files ADD COLUMN rating INTEGER NOT NULL DEFAULT 0"), err) ||
+            !exec(QStringLiteral("ALTER TABLE files ADD COLUMN note TEXT NOT NULL DEFAULT ''"), err) ||
+            !exec(QStringLiteral("UPDATE meta SET value='3' WHERE key='schema_version'"), err)) {
+            d.rollback();
+            return false;
+        }
+        if (!d.commit()) {
+            noteError(d.lastError());
+            setErr(err, d.lastError().text());
+            d.rollback();
+            return false;
+        }
+    }
+    // Future upgrades (e.g. an FTS5 table) go here as "if (version < 4) ...".
     return true;
 }
 
@@ -386,7 +408,9 @@ bool LibraryDb::attachTags(qint64 fileId, const QStringList& tags, QHash<QString
 }
 
 bool LibraryDb::cleanupOrphans(QString* err) {
-    return exec(QStringLiteral("DELETE FROM files WHERE id NOT IN (SELECT file_id FROM file_tags)"), err) &&
+    // A file is kept while it has a tag, a rating or a note.
+    return exec(QStringLiteral("DELETE FROM files WHERE rating=0 AND note='' AND "
+                               "id NOT IN (SELECT file_id FROM file_tags)"), err) &&
            exec(QStringLiteral("DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM file_tags)"), err);
 }
 
@@ -521,6 +545,67 @@ int LibraryDb::relocate(const QList<QPair<qint64, QString>>& moves, QString* err
         up.addBindValue(nullableText(fi.isFile() ? keyFor(abs) : QString()));
         up.addBindValue(fi.isFile() ? 0 : 1);
         up.addBindValue(m.first);
+        if (!up.exec()) {
+            fail(up, err);
+            d.rollback();
+            return -1;
+        }
+        count += up.numRowsAffected() > 0 ? 1 : 0;
+    }
+    if (!cleanupOrphans(err)) {
+        d.rollback();
+        return -1;
+    }
+    if (!d.commit()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        d.rollback();
+        return -1;
+    }
+    return count;
+}
+
+int LibraryDb::setRating(const QStringList& absPaths, int rating, QString* err) {
+    if (rating < 0 || rating > 5) {
+        setErr(err, QStringLiteral("Rating must be 0 to 5."));
+        return -1;
+    }
+    return setFileValue(absPaths, "rating", rating, err);
+}
+
+int LibraryDb::setNote(const QStringList& absPaths, const QString& note, QString* err) {
+    return setFileValue(absPaths, "note", note.trimmed(), err);
+}
+
+int LibraryDb::setFileValue(const QStringList& absPaths, const char* column, const QVariant& value,
+                            QString* err) {
+    QSqlDatabase d = db();
+    if (!d.transaction()) {
+        noteError(d.lastError());
+        setErr(err, d.lastError().text());
+        return -1;
+    }
+    QSqlQuery up(d);
+    up.prepare(QStringLiteral("UPDATE files SET %1=? WHERE rel_path=? AND %1 IS NOT ?")
+                   .arg(QLatin1String(column)));
+    const bool clearing = value.toString().isEmpty() || value.toString() == QLatin1String("0");
+    int count = 0;
+    for (const QString& abs : absPaths) {
+        const QString rel = toRel(QDir::cleanPath(abs));
+        if (rel.isEmpty())
+            continue;  // outside this library
+        const QFileInfo fi(abs);
+        if (!clearing && fi.isFile()) {
+            // Make sure there is a row (an untracked file gets one).
+            if (upsertFile(rel, fi.size(), fi.lastModified().toSecsSinceEpoch(), keyFor(abs),
+                           false, err) < 0) {
+                d.rollback();
+                return -1;
+            }
+        }
+        up.addBindValue(value);
+        up.addBindValue(rel);
+        up.addBindValue(value);
         if (!up.exec()) {
             fail(up, err);
             d.rollback();
@@ -718,7 +803,8 @@ QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
     QString sql = QStringLiteral(
         "SELECT f.id, f.rel_path, f.name, f.size, f.mtime, f.missing, "
         "(SELECT group_concat(t.name, char(31)) FROM file_tags ft "
-        " JOIN tags t ON t.id = ft.tag_id WHERE ft.file_id = f.id) "
+        " JOIN tags t ON t.id = ft.tag_id WHERE ft.file_id = f.id), "
+        "f.rating, f.note "
         "FROM files f WHERE 1=1");
     if (!tags.isEmpty()) {
         const QStringList marks(tags.size(), QStringLiteral("?"));
@@ -736,7 +822,9 @@ QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
                    .arg(marks.join(QLatin1Char(',')));
     }
     if (!nameFilter.isEmpty())
-        sql += QStringLiteral(" AND f.name LIKE ? ESCAPE '\\'");
+        sql += QStringLiteral(" AND (f.name LIKE ? ESCAPE '\\' OR f.note LIKE ? ESCAPE '\\')");
+    if (p.minRating > 0)
+        sql += QStringLiteral(" AND f.rating >= ?");
     sql += QStringLiteral(" ORDER BY f.name COLLATE NOCASE");
 
     QSqlQuery q(db());
@@ -751,8 +839,13 @@ QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
         q.addBindValue(static_cast<int>(tags.size()));
     for (const QString& t : excluded)
         q.addBindValue(t);
-    if (!nameFilter.isEmpty())
-        q.addBindValue(QStringLiteral("%") + escapeLike(nameFilter) + QStringLiteral("%"));
+    if (!nameFilter.isEmpty()) {
+        const QString like = QStringLiteral("%") + escapeLike(nameFilter) + QStringLiteral("%");
+        q.addBindValue(like);
+        q.addBindValue(like);
+    }
+    if (p.minRating > 0)
+        q.addBindValue(p.minRating);
 
     if (!q.exec()) {
         fail(q, err);
@@ -771,6 +864,8 @@ QList<FileRecord> LibraryDb::query(const QueryParams& p, QString* err) {
         if (!tagText.isEmpty())
             r.tags = tagText.split(QChar(31), Qt::SkipEmptyParts);
         r.tags.sort(Qt::CaseInsensitive);
+        r.rating = q.value(7).toInt();
+        r.note = q.value(8).toString();
         out.append(r);
     }
     return out;
@@ -1177,6 +1272,10 @@ QJsonObject LibraryDb::exportJson(const QString& displayName, QString* err) {
         f.insert(QStringLiteral("size"), r.size);
         f.insert(QStringLiteral("mtime"), r.mtime);
         f.insert(QStringLiteral("tags"), QJsonArray::fromStringList(r.tags));
+        if (r.rating > 0)
+            f.insert(QStringLiteral("rating"), r.rating);
+        if (!r.note.isEmpty())
+            f.insert(QStringLiteral("note"), r.note);
         files.append(f);
     }
     QJsonObject lib;

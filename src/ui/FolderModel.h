@@ -19,7 +19,7 @@ enum class TagFilter { All, Untagged, Tagged };
 class FolderModel : public QAbstractTableModel {
     Q_OBJECT
 public:
-    enum Column { Name, Tags, Size, Modified, Type, ColumnCount };
+    enum Column { Name, Tags, Rating, Size, Modified, Type, ColumnCount };
 
     struct Entry {
         QString name;
@@ -36,11 +36,11 @@ public:
     const QString& folder() const { return m_folder; }
     void refresh();
 
-    // Tagged files of all online libraries, keyed by keyFor(absPath).
+    // Files of all online libraries (tagged, rated or with a note), keyed by keyFor(absPath).
     void setTagged(QHash<QString, FileRecord> tagged);
     // Colour of each tag, keyed by lower-case name. Names not listed have no colour.
     void setTagColors(const QHash<QString, QString>& colors);
-    bool isTagged(const Entry& entry) const;
+    bool isTagged(const Entry& entry) const;  // has at least one tag
 
     const Entry& entryAt(int row) const { return m_entries.at(row); }
     // The library record for a tagged file, or a plain record (id 0, no tags).

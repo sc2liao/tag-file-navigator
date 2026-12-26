@@ -63,7 +63,7 @@ src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFile
                            Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
 src/core/ZipArchive.*      Stored (uncompressed) ZIP writer for "Zip selected / all results". No dependency.
 src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel (+ FolderFilterProxy), PreviewPane, TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder), TagChips (tag colours, swatches, chip delegate).
-tests/test_librarydb.cpp   Database-layer tests (+ migration from schema 1, tag colours, zip round trip).
+tests/test_librarydb.cpp   Database-layer tests (+ migration from schema 1, tag colours, ratings/notes, zip round trip).
 build_local.ps1            One-step local MinGW build.
 ```
 
@@ -80,7 +80,8 @@ build_local.ps1            One-step local MinGW build.
 4. **Paths.** USB-style library (db inside a `.tagnav` folder): paths stored *relative to the drive
    root*, never the drive letter; the drive is recognised by volume serial number. Other libraries:
    absolute paths. Use forward slashes and `QDir::cleanPath` internally; `rel_path` is `COLLATE NOCASE`.
-5. **Only tagged files are stored.** A file with no tags is deleted from the library; unused tags too.
+5. **Only files with something to keep are stored.** A file with no tags, no rating and no note is
+   deleted from the library (`cleanupOrphans`); unused tags too.
 6. **USB-safe SQLite settings:** `journal_mode=DELETE` (not WAL), `synchronous=FULL`, short
    transactions, `foreign_keys=ON`.
 7. **Never modify a foreign SQLite file.** `open(create=false)` requires the `meta` row `app='tagnav'`.
@@ -137,9 +138,16 @@ build_local.ps1            One-step local MinGW build.
 - Undo (Ctrl+Z, `MainWindow::undo`) covers file operations and tag edits made in this app, newest first,
   up to 30 steps, for this session only. No redo. Permanent delete cannot be undone.
 - If filename search becomes slow at scale, add SQLite FTS5 (needs a schema version bump).
-- Schema is v2 (tags.color). A library opened by this build is upgraded in place and then refused by
-  older builds ("created by a newer version"), including USB libraries used on other PCs. Update every
-  computer that shares a library. A read-only v1 database cannot be upgraded and goes Offline.
+- Ratings and notes (schema v3, `files.rating` 0..5, `files.note`): preview pane (stars, note editor
+  that saves 1.5 s after typing stops or on focus loss), Tags menu > Rating (Ctrl+0..5), right-click
+  > Rating / Edit note. The name filter also searches notes; "minimum rating" combo in the Tags dock
+  (`QueryParams::minRating`, also in saved searches). Ratings/notes follow moves and copies
+  (`LibraryManager::pathsMoved` -> `restoreMeta`), come back with a Recycle Bin undo, and are in the
+  JSON backup. "Remove all tags" keeps them. Undo via `UndoStep::MetaChanged`.
+- Schema is v3 (v2: tags.color, v3: files.rating/note). A library opened by this build is upgraded in
+  place and then refused by older builds ("created by a newer version"), including USB libraries used
+  on other PCs. Update every computer that shares a library. A read-only older database cannot be
+  upgraded and goes Offline.
 
 ## Environment notes for AI tools
 

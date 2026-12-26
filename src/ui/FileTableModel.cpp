@@ -53,6 +53,10 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const {
             return QDateTime::fromSecsSinceEpoch(r.mtime).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
         case LibraryName:
             return r.libraryName;
+        case Rating:
+            return QString(r.rating, QChar(0x2605));  // black stars
+        case Note:
+            return r.note.section(QLatin1Char('\n'), 0, 0);
         }
         break;
     case Qt::UserRole:  // sort key
@@ -69,6 +73,10 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const {
             return r.mtime;
         case LibraryName:
             return r.libraryName.toLower();
+        case Rating:
+            return r.rating;
+        case Note:
+            return r.note.toLower();
         }
         break;
     case Qt::ForegroundRole:
@@ -80,6 +88,8 @@ QVariant FileTableModel::data(const QModelIndex& index, int role) const {
             return tagchips::chipsFor(r.tags, m_tagColors);
         break;
     case Qt::ToolTipRole:
+        if (!r.note.isEmpty())
+            return QDir::toNativeSeparators(r.absPath) + QStringLiteral("\n\n") + r.note;
         return QDir::toNativeSeparators(r.absPath);
     case Qt::TextAlignmentRole:
         if (index.column() == Size)
@@ -105,6 +115,10 @@ QVariant FileTableModel::headerData(int section, Qt::Orientation orientation, in
         return tr("Modified");
     case LibraryName:
         return tr("Library");
+    case Rating:
+        return tr("Rating");
+    case Note:
+        return tr("Note");
     }
     return {};
 }

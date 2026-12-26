@@ -2,6 +2,10 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QEvent>
+#include <QHBoxLayout>
+#include <QPlainTextEdit>
+#include <QToolButton>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QLabel>
@@ -56,9 +60,46 @@ PreviewPane::PreviewPane(QWidget* parent) : QWidget(parent) {
     m_info->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_info->setAlignment(Qt::AlignTop | Qt::AlignLeft);
 
+    m_metaBox = new QWidget(this);
+    auto* metaLayout = new QVBoxLayout(m_metaBox);
+    metaLayout->setContentsMargins(0, 0, 0, 0);
+    auto* starRow = new QHBoxLayout;
+    starRow->setSpacing(0);
+    starRow->addWidget(new QLabel(tr("Rating:"), m_metaBox));
+    for (int i = 1; i <= 5; ++i) {
+        auto* b = new QToolButton(m_metaBox);
+        b->setAutoRaise(true);
+        b->setText(QString(QChar(0x2605)));
+        QFont f = b->font();
+        f.setPointSizeF(f.pointSizeF() * 1.4);
+        b->setFont(f);
+        b->setToolTip(tr("%n star(s). Click the current rating again to clear it. "
+                         "Shortcut: Ctrl+%n (Ctrl+0 clears).", nullptr, i));
+        connect(b, &QToolButton::clicked, this, [this, i] { starClicked(i); });
+        m_stars << b;
+        starRow->addWidget(b);
+    }
+    starRow->addStretch(1);
+    metaLayout->addLayout(starRow);
+    m_note = new QPlainTextEdit(m_metaBox);
+    m_note->setPlaceholderText(tr("Note (saved automatically, also found by the name search)"));
+    m_note->setMaximumHeight(90);
+    m_note->setTabChangesFocus(true);
+    m_note->installEventFilter(this);
+    metaLayout->addWidget(m_note);
+
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(m_image, 1);
     layout->addWidget(m_info, 0);
+    layout->addWidget(m_metaBox, 0);
+
+    m_noteTimer.setSingleShot(true);
+    m_noteTimer.setInterval(1500);
+    connect(&m_noteTimer, &QTimer::timeout, this, &PreviewPane::flushNote);
+    connect(m_note, &QPlainTextEdit::textChanged, this, [this] {
+        if (!m_metaPath.isEmpty())
+            m_noteTimer.start();
+    });
 
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(120);
@@ -66,7 +107,42 @@ PreviewPane::PreviewPane(QWidget* parent) : QWidget(parent) {
     clear();
 }
 
+void PreviewPane::flushNote() {
+    m_noteTimer.stop();
+    if (m_metaPath.isEmpty())
+        return;
+    const QString text = m_note->toPlainText().trimmed();
+    if (text == m_savedNote)
+        return;
+    m_savedNote = text;
+    emit noteChanged(m_metaPath, text);
+}
+
+bool PreviewPane::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == m_note && event->type() == QEvent::FocusOut)
+        flushNote();
+    return QWidget::eventFilter(watched, event);
+}
+
+void PreviewPane::setStars(int rating) {
+    m_rating = rating;
+    for (int i = 0; i < m_stars.size(); ++i)
+        m_stars[i]->setStyleSheet(i < rating ? QStringLiteral("color: #F5A623;")
+                                             : QStringLiteral("color: #BDBDBD;"));
+}
+
+void PreviewPane::starClicked(int star) {
+    if (m_metaPath.isEmpty())
+        return;
+    const int rating = star == m_rating ? 0 : star;
+    setStars(rating);
+    emit ratingChanged(m_metaPath, rating);
+}
+
 void PreviewPane::clear() {
+    flushNote();
+    m_metaPath.clear();
+    m_metaBox->hide();
     ++m_generation;
     m_debounce.stop();
     m_imagePath.clear();
@@ -76,6 +152,22 @@ void PreviewPane::clear() {
 }
 
 void PreviewPane::showRecord(const FileRecord& rec) {
+    const bool sameFile = QDir::cleanPath(rec.absPath) == m_metaPath;
+    if (!sameFile)
+        flushNote();
+    m_metaPath = QDir::cleanPath(rec.absPath);
+    m_metaBox->show();
+    setStars(rec.rating);
+    // A refresh of the same file must not overwrite a note that is being typed.
+    const bool typing = sameFile && (m_note->hasFocus() || m_noteTimer.isActive());
+    if (!typing) {
+        const QSignalBlocker blocker(m_note);
+        m_savedNote = rec.note;
+        if (m_note->toPlainText() != rec.note)
+            m_note->setPlainText(rec.note);
+    } else if (!m_noteTimer.isActive() && rec.note != m_savedNote) {
+        m_savedNote = rec.note;
+    }
     ++m_generation;
     m_imagePath.clear();
     m_info->setText(

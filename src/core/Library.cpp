@@ -193,6 +193,36 @@ void LibraryWorker::setTagColor(QString name, QString color) {
         emit changed();
 }
 
+void LibraryWorker::setRating(QStringList paths, int rating) {
+    if (!guard()) {
+        emit info(QStringLiteral("Could not save the rating: library is offline."));
+        return;
+    }
+    QString err;
+    const int n = m_db.setRating(paths, rating, &err);
+    if (n < 0) {
+        fail(err);
+        return;
+    }
+    if (n > 0)
+        emit changed();
+}
+
+void LibraryWorker::setNote(QStringList paths, QString note) {
+    if (!guard()) {
+        emit info(QStringLiteral("Could not save the note: library is offline."));
+        return;
+    }
+    QString err;
+    const int n = m_db.setNote(paths, note, &err);
+    if (n < 0) {
+        fail(err);
+        return;
+    }
+    if (n > 0)
+        emit changed();
+}
+
 void LibraryWorker::autoMaintain(bool verbose) {
     if (!guard())
         return;
@@ -441,6 +471,14 @@ void Library::deleteTag(const QString& name) {
 
 void Library::setTagColor(const QString& name, const QString& color) {
     post([w = m_worker, name, color] { w->setTagColor(name, color); });
+}
+
+void Library::setRating(const QStringList& absPaths, int rating) {
+    post([w = m_worker, absPaths, rating] { w->setRating(absPaths, rating); });
+}
+
+void Library::setNote(const QStringList& absPaths, const QString& note) {
+    post([w = m_worker, absPaths, note] { w->setNote(absPaths, note); });
 }
 
 void Library::autoMaintain(bool verbose) {

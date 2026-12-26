@@ -13,6 +13,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
+class QMenu;
 class QSortFilterProxyModel;
 class QTableView;
 class QTabWidget;
@@ -91,7 +92,7 @@ private:
     // Undo (Ctrl+Z) for file operations and tag edits made in this app.
     struct UndoStep {
         enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved, TagsReplaced, TagRespelled,
-                    TagColor };
+                    TagColor, MetaChanged };
         Kind kind = FileMove;
         QString text;                                // e.g. "Move 3 item(s)"
         QList<QPair<QString, QString>> pairs;        // FileMove / FileCopy: (old, new)
@@ -101,7 +102,16 @@ private:
         QList<QPair<QString, QStringList>> pathTags2;// TagsReplaced: tags to put back afterwards
         QString from, to;                            // TagRespelled: case-only rename;
                                                      // TagColor: tag name, previous colour
+        QList<FileMeta> metas;                       // ratings/notes to put back (MetaChanged, Recycle)
     };
+    // Ratings and notes, with undo.
+    void setRatingFor(const QStringList& files, int rating);
+    void setNoteFor(const QStringList& files, const QString& note);
+    void rateSelected(int rating);
+    void editNoteOfSelected();
+    // shortcuts: real Ctrl+0..5 shortcuts (menu bar); otherwise only shown as a hint.
+    void addRatingMenu(QMenu* menu, bool shortcuts);
+    QList<FileMeta> metaSnapshot(const QStringList& files) const;
     // Tag list: tick = must have, "excluded" = must NOT have (right-click).
     QStringList excludedTags() const;
     void setTagExcluded(QListWidgetItem* item, bool excluded);
@@ -128,6 +138,7 @@ private:
         QStringList include, exclude;
         int mode = 0;  // MatchMode
         QString nameFilter;
+        int minRating = 0;
     };
     void loadSavedSearches();
     void storeSavedSearches();
@@ -163,6 +174,7 @@ private:
     QLineEdit* m_tagSearch;
     QLineEdit* m_nameEdit;
     QComboBox* m_mode;
+    QComboBox* m_minRating = nullptr;
     PreviewPane* m_preview;
     QLabel* m_libStatus;
     QWidget* m_busyWidget = nullptr;  // "Saving tags..." indicator in the status bar

@@ -53,6 +53,7 @@ private slots:
     void autoRelinkFindsMovedFiles();
     void tagColors();
     void migratesVersion1Library();
+    void ratingsAndNotes();
     void zipWriterStoresFiles();
 };
 
@@ -535,6 +536,64 @@ void TestLibraryDb::migratesVersion1Library() {
     QCOMPARE(db.setTagColor("old", "#43A047", &err), 1);
     QCOMPARE(db.allTags(&err).first().color, QString("#43A047"));
     QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"a.txt"}));
+    // Version 3 columns were added too.
+    QCOMPARE(db.setRating({a}, 4, &err), 1);
+    QueryParams rated;
+    rated.minRating = 4;
+    QCOMPARE(int(db.query(rated, &err).size()), 1);
+    QVERIFY2(err.isEmpty(), qPrintable(err));
+    db.close();
+}
+
+void TestLibraryDb::ratingsAndNotes() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "22");
+    const QString c = makeFile(tmp.path(), "c.txt", "333");
+    LibraryDb db("t_meta");
+    QString err;
+    QVERIFY2(db.open(tmp.path() + "/lib.db", true, &err), qPrintable(err));
+
+    // A rating or note alone keeps an untagged file in the library.
+    QCOMPARE(db.setRating({a, b}, 5, &err), 2);
+    QCOMPARE(db.setNote({c}, "  invoice for March  ", &err), 1);
+    QVERIFY(err.isEmpty());
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"a.txt", "b.txt", "c.txt"}));
+    QCOMPARE(db.setRating({a}, 5, &err), 0);   // unchanged
+    QCOMPARE(db.setRating({a}, 6, &err), -1);  // out of range
+    err.clear();
+
+    QueryParams p;
+    p.minRating = 4;
+    QCOMPARE(names(db.query(p, &err)), QStringList({"a.txt", "b.txt"}));
+    p = QueryParams();
+    p.nameFilter = "MARCH";  // the search box also looks in notes
+    const QList<FileRecord> found = db.query(p, &err);
+    QCOMPARE(names(found), QStringList({"c.txt"}));
+    QCOMPARE(found.first().note, QString("invoice for March"));
+    QCOMPARE(found.first().rating, 0);
+
+    // Clearing the last thing that kept a file drops the row; tags still keep it.
+    QVERIFY(db.addTags({b}, {"keep"}, &err));
+    QCOMPARE(db.setRating({a, b}, 0, &err), 2);
+    QCOMPARE(db.setNote({c}, "", &err), 1);
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"b.txt"}));
+    // Removing the tag of a rated file keeps it.
+    QCOMPARE(db.setRating({b}, 2, &err), 1);
+    const qint64 idB = db.query(QueryParams(), &err).first().id;
+    QVERIFY(db.removeTags({idB}, {"keep"}, &err));
+    const QList<FileRecord> left = db.query(QueryParams(), &err);
+    QCOMPARE(names(left), QStringList({"b.txt"}));
+    QVERIFY(left.first().tags.isEmpty());
+    QVERIFY(db.allTags(&err).isEmpty());
+
+    // Outside the library and not existing files are ignored.
+    QCOMPARE(db.setRating({tmp.path() + "/nope.txt"}, 3, &err), 0);
+    QVERIFY(err.isEmpty());
+
+    const QJsonObject json = db.exportJson("x", &err);
+    const QJsonObject f = json.value("files").toArray().first().toObject();
+    QCOMPARE(f.value("rating").toInt(), 2);
     db.close();
 }
 

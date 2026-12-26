@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QMap>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
@@ -446,6 +447,98 @@ bool LibraryManager::tagFiles(const QStringList& absPaths, const QStringList& ta
     return true;
 }
 
+bool LibraryManager::setRating(const QStringList& absPaths, int rating, QString* err) {
+    QHash<Library*, QStringList> groups;
+    for (const QString& p : absPaths)
+        if (Library* lib = libraryForPath(p))
+            groups[lib] << p;
+    QStringList unavailable;
+    for (auto it = groups.constBegin(); it != groups.constEnd(); ++it) {
+        if (!usable(it.key())) {
+            unavailable << it.key()->name();
+            continue;
+        }
+        it.key()->setRating(it.value(), rating);
+    }
+    if (!unavailable.isEmpty()) {
+        if (err)
+            *err = tr("Not saved, library not available: %1").arg(unavailable.join(QStringLiteral(", ")));
+        return false;
+    }
+    return true;
+}
+
+bool LibraryManager::setNote(const QStringList& absPaths, const QString& note, QString* err) {
+    QHash<Library*, QStringList> groups;
+    for (const QString& p : absPaths)
+        if (Library* lib = libraryForPath(p))
+            groups[lib] << p;
+    QStringList unavailable;
+    for (auto it = groups.constBegin(); it != groups.constEnd(); ++it) {
+        if (!usable(it.key())) {
+            unavailable << it.key()->name();
+            continue;
+        }
+        it.key()->setNote(it.value(), note);
+    }
+    if (!unavailable.isEmpty()) {
+        if (err)
+            *err = tr("Not saved, library not available: %1").arg(unavailable.join(QStringLiteral(", ")));
+        return false;
+    }
+    return true;
+}
+
+QList<FileMeta> LibraryManager::metaUnder(const QStringList& pathsIn) const {
+    QList<FileMeta> out;
+    QStringList paths;
+    for (const QString& p : pathsIn)
+        paths << QDir::cleanPath(p);
+    for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
+        for (const FileRecord& r : it.value()) {
+            if (r.rating == 0 && r.note.isEmpty())
+                continue;
+            const QString path = QDir::cleanPath(r.absPath);
+            for (const QString& p : std::as_const(paths)) {
+                if (pathUnder(path, p)) {
+                    out.append({path, r.rating, r.note});
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void LibraryManager::restoreMeta(const QList<FileMeta>& metas) {
+    // Grouped by value. Values that set something go first, clears last, so a
+    // file is never dropped (no tag, rating or note) between two steps.
+    QMap<int, QStringList> ratings;
+    QHash<QString, QStringList> notes;
+    for (const FileMeta& m : metas) {
+        ratings[m.rating] << m.path;
+        notes[m.note] << m.path;
+    }
+    QStringList errors;
+    auto note = [&](bool ok, const QString& err) {
+        if (!ok && !errors.contains(err))
+            errors << err;
+    };
+    QString err;
+    for (auto it = ratings.constBegin(); it != ratings.constEnd(); ++it)
+        if (it.key() > 0)
+            note(setRating(it.value(), it.key(), &err), err);
+    for (auto it = notes.constBegin(); it != notes.constEnd(); ++it)
+        if (!it.key().isEmpty())
+            note(setNote(it.value(), it.key(), &err), err);
+    if (ratings.contains(0))
+        note(setRating(ratings.value(0), 0, &err), err);
+    if (notes.contains(QString()))
+        note(setNote(notes.value(QString()), QString(), &err), err);
+    if (!errors.isEmpty())
+        emit message(errors.join(QStringLiteral("; ")));
+}
+
 void LibraryManager::untag(const QList<FileRecord>& rows, const QStringList& tags) {
     QHash<QString, QList<qint64>> byLib;
     for (const FileRecord& r : rows)
@@ -475,6 +568,7 @@ void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, b
     QHash<QString, QStringList> adds;                             // tag list -> new paths
     QHash<QString, QStringList> addTags;                          // tag list key -> tags
     QList<FileRecord> removals;                                   // moved to another library
+    QList<FileMeta> metas;                                        // ratings/notes that go along
     QStringList unavailable;                                      // target libraries offline
 
     for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
@@ -503,9 +597,13 @@ void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, b
                     unavailable << dst->name();
                 continue;
             }
-            const QString key = r.tags.join(QChar(31)).toLower();
-            adds[key] << newPath;
-            addTags.insert(key, r.tags);
+            if (!r.tags.isEmpty()) {
+                const QString key = r.tags.join(QChar(31)).toLower();
+                adds[key] << newPath;
+                addTags.insert(key, r.tags);
+            }
+            if (r.rating > 0 || !r.note.isEmpty())
+                metas.append({newPath, r.rating, r.note});
             if (!copied)
                 removals << r;
         }
@@ -516,6 +614,8 @@ void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, b
 
     for (auto it = adds.constBegin(); it != adds.constEnd(); ++it)
         tagFiles(it.value(), addTags.value(it.key()), nullptr);
+    if (!metas.isEmpty())
+        restoreMeta(metas);
     if (!removals.isEmpty())
         removeFiles(removals);
     if (!unavailable.isEmpty())

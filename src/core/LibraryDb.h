@@ -8,6 +8,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QString>
+#include <QVariant>
 
 namespace tagnav {
 
@@ -27,8 +28,9 @@ namespace tagnav {
 //   * Any other library: paths are stored absolute ("C:/Users/me/a.txt").
 class LibraryDb {
 public:
-    // 2: tags.color (tag colours). Migrated in place from 1 by ensureSchema().
-    static constexpr int kSchemaVersion = 2;
+    // 2: tags.color (tag colours). 3: files.rating, files.note.
+    // Older versions are migrated in place by ensureSchema().
+    static constexpr int kSchemaVersion = 3;
 
     explicit LibraryDb(const QString& connectionName);
     ~LibraryDb();
@@ -75,6 +77,12 @@ public:
     // of tags changed (0 if this library does not have the tag), or -1 on error.
     int setTagColor(const QString& name, const QString& color, QString* err);
 
+    // Star rating (0..5, 0 clears) / note ("" clears) of files. Files not yet in
+    // the library are added if they exist on disk (a file with a rating or note
+    // is kept even without tags). Returns the number of files changed, or -1.
+    int setRating(const QStringList& absPaths, int rating, QString* err);
+    int setNote(const QStringList& absPaths, const QString& note, QString* err);
+
     QList<TagInfo> allTags(QString* err);
     QList<FileRecord> query(const QueryParams& params, QString* err);
 
@@ -111,6 +119,9 @@ private:
     bool attachTags(qint64 fileId, const QStringList& tags, QHash<QString, qint64>& cache,
                     QString* err);
     bool cleanupOrphans(QString* err);
+    // Sets one column ("rating" or "note") of the given files, see setRating().
+    int setFileValue(const QStringList& absPaths, const char* column, const QVariant& value,
+                     QString* err);
     QString keyFor(const QString& absPath);
     qint64 tagId(const QString& name, QString* err);  // 0 = no such tag, -1 = error
 

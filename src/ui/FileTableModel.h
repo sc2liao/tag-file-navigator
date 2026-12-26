@@ -13,7 +13,7 @@ namespace tagnav {
 class FileTableModel : public QAbstractTableModel {
     Q_OBJECT
 public:
-    enum Column { Name, Tags, Folder, Size, Modified, LibraryName, ColumnCount };
+    enum Column { Name, Tags, Rating, Folder, Size, Modified, LibraryName, Note, ColumnCount };
 
     explicit FileTableModel(QObject* parent = nullptr);
 

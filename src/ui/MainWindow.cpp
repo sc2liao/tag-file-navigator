@@ -129,7 +129,7 @@ void MainWindow::buildUi() {
     v->setContentsMargins(6, 6, 6, 6);
 
     m_nameEdit = new QLineEdit(central);
-    m_nameEdit->setPlaceholderText(tr("Filter by file name…"));
+    m_nameEdit->setPlaceholderText(tr("Filter by file name or note…"));
     m_nameEdit->setClearButtonEnabled(true);
     v->addWidget(m_nameEdit);
 
@@ -158,6 +158,7 @@ void MainWindow::buildUi() {
     m_view->sortByColumn(FileTableModel::Name, Qt::AscendingOrder);
     m_view->setColumnWidth(FileTableModel::Name, 280);
     m_view->setColumnWidth(FileTableModel::Tags, 220);
+    m_view->setColumnWidth(FileTableModel::Rating, 70);
     m_view->setColumnWidth(FileTableModel::Folder, 260);
     m_view->setColumnWidth(FileTableModel::Size, 80);
     m_view->setColumnWidth(FileTableModel::Modified, 130);
@@ -200,6 +201,15 @@ void MainWindow::buildUi() {
     m_mode->addItem(tr("Match ANY checked tag (OR)"), static_cast<int>(MatchMode::Any));
     tv->addWidget(m_mode);
 
+    m_minRating = new QComboBox(tagBox);
+    m_minRating->addItem(tr("Any rating"), 0);
+    for (int i = 1; i <= 5; ++i)
+        m_minRating->addItem(i == 5 ? QString(5, QChar(0x2605))
+                                    : tr("%1 or more").arg(QString(i, QChar(0x2605))),
+                             i);
+    m_minRating->setToolTip(tr("Only show files with at least this many stars"));
+    tv->addWidget(m_minRating);
+
     m_tagSearch = new QLineEdit(tagBox);
     m_tagSearch->setPlaceholderText(tr("Search tags…"));
     m_tagSearch->setClearButtonEnabled(true);
@@ -226,6 +236,7 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::LeftDockWidgetArea, tagDock);
 
     connect(m_mode, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::triggerQuery);
+    connect(m_minRating, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::triggerQuery);
     connect(m_tagSearch, &QLineEdit::textChanged, this, &MainWindow::applyTagSearch);
     connect(m_tagList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
         // Ticking an excluded tag turns it into a "must have" tag.
@@ -247,6 +258,10 @@ void MainWindow::buildUi() {
     m_previewDock = previewDock;
     previewDock->setObjectName(QStringLiteral("previewDock"));
     previewDock->setWidget(m_preview);
+    connect(m_preview, &PreviewPane::ratingChanged, this,
+            [this](const QString& path, int rating) { setRatingFor({path}, rating); });
+    connect(m_preview, &PreviewPane::noteChanged, this,
+            [this](const QString& path, const QString& note) { setNoteFor({path}, note); });
     addDockWidget(Qt::RightDockWidgetArea, previewDock);
     resizeDocks({tagDock, previewDock}, {240, 300}, Qt::Horizontal);
 
@@ -318,6 +333,9 @@ void MainWindow::buildMenus() {
     tags->addAction(tr("&Remove tags from selected…"), this, &MainWindow::untagSelected);
     tags->addSeparator();
     tags->addAction(tr("Remove a&ll tags from selected"), this, &MainWindow::removeSelectedFromLibrary);
+    tags->addSeparator();
+    addRatingMenu(tags, true);
+    tags->addAction(tr("Edit &note of selected…"), this, &MainWindow::editNoteOfSelected);
     tags->addSeparator();
     tags->addAction(tr("&Manage tags (rename, merge, delete)…"), this, &MainWindow::showTagManager)
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T));
@@ -553,6 +571,7 @@ void MainWindow::triggerQuery() {
     p.excludeTags = excludedTags();
     p.mode = static_cast<MatchMode>(m_mode->currentData().toInt());
     p.nameFilter = m_nameEdit->text();
+    p.minRating = m_minRating->currentData().toInt();
     m_manager->setQuery(p);
 }
 
@@ -579,6 +598,10 @@ void MainWindow::clearTagSelection() {
                 updateTagItem(it);
             }
         }
+    }
+    {
+        const QSignalBlocker blocker(m_minRating);
+        m_minRating->setCurrentIndex(0);
     }
     applyTagSearch();
     triggerQuery();
@@ -607,6 +630,7 @@ void MainWindow::loadSavedSearches() {
         ss.exclude = s.value(QStringLiteral("exclude")).toStringList();
         ss.mode = s.value(QStringLiteral("mode")).toInt();
         ss.nameFilter = s.value(QStringLiteral("nameFilter")).toString();
+        ss.minRating = s.value(QStringLiteral("minRating"), 0).toInt();
         if (!ss.name.isEmpty())
             m_saved.append(ss);
     }
@@ -626,6 +650,7 @@ void MainWindow::storeSavedSearches() {
         s.setValue(QStringLiteral("exclude"), ss.exclude);
         s.setValue(QStringLiteral("mode"), ss.mode);
         s.setValue(QStringLiteral("nameFilter"), ss.nameFilter);
+        s.setValue(QStringLiteral("minRating"), ss.minRating);
     }
     s.endArray();
     s.sync();
@@ -639,7 +664,9 @@ QString MainWindow::describe(const SavedSearch& s) const {
     if (!s.exclude.isEmpty())
         lines << tr("NOT: %1").arg(s.exclude.join(QStringLiteral(", ")));
     if (!s.nameFilter.isEmpty())
-        lines << tr("Name contains: %1").arg(s.nameFilter);
+        lines << tr("Name or note contains: %1").arg(s.nameFilter);
+    if (s.minRating > 0)
+        lines << tr("Rating: at least %1").arg(QString(s.minRating, QChar(0x2605)));
     return lines.join(QLatin1Char('\n'));
 }
 
@@ -661,7 +688,8 @@ void MainWindow::saveCurrentSearch() {
     s.exclude = excludedTags();
     s.mode = m_mode->currentData().toInt();
     s.nameFilter = m_nameEdit->text().trimmed();
-    if (s.include.isEmpty() && s.exclude.isEmpty() && s.nameFilter.isEmpty()) {
+    s.minRating = m_minRating->currentData().toInt();
+    if (s.include.isEmpty() && s.exclude.isEmpty() && s.nameFilter.isEmpty() && s.minRating == 0) {
         QMessageBox::information(this, tr("Save search"),
                                  tr("Tick or exclude some tags (or type a file name filter) first, "
                                     "then save the search."));
@@ -674,6 +702,9 @@ void MainWindow::saveCurrentSearch() {
     if (!s.nameFilter.isEmpty())
         suggestion += (suggestion.isEmpty() ? QString() : QStringLiteral(" ")) +
                       QStringLiteral("\"%1\"").arg(s.nameFilter);
+    if (s.minRating > 0)
+        suggestion += (suggestion.isEmpty() ? QString() : QStringLiteral(" ")) +
+                      QString(s.minRating, QChar(0x2605));
     bool ok = false;
     s.name = QInputDialog::getText(this, tr("Save search"), tr("Name of this search:"), QLineEdit::Normal,
                                    suggestion, &ok)
@@ -743,6 +774,11 @@ void MainWindow::applySavedSearch(int index) {
     {
         const QSignalBlocker b2(m_nameEdit);
         m_nameEdit->setText(s.nameFilter);
+    }
+    {
+        const QSignalBlocker b3(m_minRating);
+        const int ratingIndex = m_minRating->findData(s.minRating);
+        m_minRating->setCurrentIndex(ratingIndex >= 0 ? ratingIndex : 0);
     }
     applyTagSearch();
     triggerQuery();
@@ -1074,7 +1110,7 @@ void MainWindow::untagSelected() {
                                               "nothing to remove."));
         return;
     }
-    sel.removeIf([](const FileRecord& r) { return r.id == 0; });
+    sel.removeIf([](const FileRecord& r) { return r.id == 0 || r.tags.isEmpty(); });
 
     TagPickDialog dlg(tr("Remove tags"), tr("Remove the checked tags from %1 file(s):").arg(sel.size()),
                       present, false, this);
@@ -1107,7 +1143,8 @@ void MainWindow::removeSelectedFromLibrary() {
         statusBar()->showMessage(tr("Select one or more files or folders first."), 4000);
         return;
     }
-    sel.removeIf([](const FileRecord& r) { return r.id == 0; });  // not in any library
+    // Not in any library, or only rated / with a note.
+    sel.removeIf([](const FileRecord& r) { return r.id == 0 || r.tags.isEmpty(); });
     if (sel.isEmpty()) {
         QMessageBox::information(this, tr("Remove all tags"),
                                  folders ? tr("No file in the selected folder(s) or their subfolders "
@@ -1116,8 +1153,7 @@ void MainWindow::removeSelectedFromLibrary() {
                                               "nothing to remove."));
         return;
     }
-    // A file without tags is not kept in a library, so "remove all tags" and
-    // "remove from library" are the same thing. The files on disk are not touched.
+    // The files on disk are not touched; a rating or note stays.
     if (QMessageBox::question(this, tr("Remove all tags"),
                               tr("Remove all tags from %n file(s)?\nThe files themselves are not "
                                  "changed. Ctrl+Z brings the tags back.",
@@ -1128,7 +1164,7 @@ void MainWindow::removeSelectedFromLibrary() {
     step.text = tr("Remove all tags from %n file(s)", nullptr, static_cast<int>(sel.size()));
     for (const FileRecord& r : std::as_const(sel))
         step.pathTags.append({QDir::cleanPath(r.absPath), r.tags});
-    m_manager->removeFiles(sel);
+    m_manager->removeTagsByPath(step.pathTags);
     pushUndo(step);
 }
 
@@ -1474,6 +1510,9 @@ void MainWindow::showContextMenu(const QPoint& pos) {
     menu.addAction(tr("Add tags…"), this, &MainWindow::tagSelected);
     menu.addAction(tr("Remove tags…"), this, &MainWindow::untagSelected);
     menu.addAction(tr("Remove all tags"), this, &MainWindow::removeSelectedFromLibrary);
+    menu.addSeparator();
+    addRatingMenu(&menu, false);
+    menu.addAction(tr("Edit note…"), this, &MainWindow::editNoteOfSelected);
     menu.exec(m_view->viewport()->mapToGlobal(pos));
 }
 
@@ -1570,6 +1609,7 @@ QWidget* MainWindow::buildBrowseTab() {
     m_folderView->sortByColumn(FolderModel::Name, Qt::AscendingOrder);
     m_folderView->setColumnWidth(FolderModel::Name, 320);
     m_folderView->setColumnWidth(FolderModel::Tags, 220);
+    m_folderView->setColumnWidth(FolderModel::Rating, 70);
     m_folderView->setColumnWidth(FolderModel::Size, 90);
     m_folderView->setColumnWidth(FolderModel::Modified, 130);
     applySelectionStyle(m_folderView);
@@ -1742,6 +1782,11 @@ void MainWindow::showBrowseContextMenu(const QPoint& pos) {
                                                : tr("(No tags on the selection)"));
         none->setEnabled(false);
     }
+    if (folders == 0) {
+        menu.addSeparator();
+        addRatingMenu(&menu, false);
+        menu.addAction(tr("Edit note…"), this, &MainWindow::editNoteOfSelected);
+    }
     menu.exec(m_folderView->viewport()->mapToGlobal(pos));
     m_actOpenWith->setEnabled(true);
     m_actRename->setEnabled(true);
@@ -1778,6 +1823,8 @@ void MainWindow::runFileOp(platform::FileOp op, const QStringList& sources, cons
     const QList<QPair<QString, QStringList>> tagsBefore =
         op == platform::FileOp::Recycle ? m_manager->tagsUnder(sources)
                                         : QList<QPair<QString, QStringList>>();
+    const QList<FileMeta> metaBefore =
+        op == platform::FileOp::Recycle ? m_manager->metaUnder(sources) : QList<FileMeta>();
 
     const platform::FileOpResult res =
         platform::fileOperation(op, sources, target, static_cast<quintptr>(winId()));
@@ -1811,6 +1858,12 @@ void MainWindow::runFileOp(platform::FileOp op, const QStringList& sources, cons
             for (const QString& d : std::as_const(res.deleted))
                 if (pathIsUnder(pt.first, d)) {
                     step.pathTags.append(pt);
+                    break;
+                }
+        for (const FileMeta& m : metaBefore)
+            for (const QString& d : std::as_const(res.deleted))
+                if (pathIsUnder(m.path, d)) {
+                    step.metas.append(m);
                     break;
                 }
         break;
@@ -1920,6 +1973,15 @@ void MainWindow::undo() {
                     break;
                 }
         m_manager->restoreTags(tags);
+        QList<FileMeta> metas;
+        for (const FileMeta& m : step.metas)
+            for (const QString& r : std::as_const(restored))
+                if (pathIsUnder(m.path, r)) {
+                    metas.append(m);
+                    break;
+                }
+        if (!metas.isEmpty())
+            m_manager->restoreMeta(metas);
         error = res.error;
         break;
     }
@@ -1937,6 +1999,9 @@ void MainWindow::undo() {
         break;
     case UndoStep::TagColor:
         m_manager->setTagColor(step.from, step.to);
+        break;
+    case UndoStep::MetaChanged:
+        m_manager->restoreMeta(step.metas);
         break;
     case UndoStep::TagRespelled: {
         m_manager->renameTag(step.to, step.from);
@@ -2053,6 +2118,115 @@ void MainWindow::onAllFiles(const QList<FileRecord>& rows) {
     m_folderModel->setTagged(std::move(map));
     m_folderProxy->refilter();  // the untagged / tagged filter depends on this set
     onSelectionChanged();       // refresh the preview's tag list
+}
+
+// ---------------------------------------------------------------------------
+// ratings and notes
+// ---------------------------------------------------------------------------
+
+QList<FileMeta> MainWindow::metaSnapshot(const QStringList& files) const {
+    QHash<QString, FileMeta> known;
+    for (const FileMeta& m : m_manager->metaUnder(files))
+        known.insert(m.path.toLower(), m);
+    QList<FileMeta> out;
+    for (const QString& f : files) {
+        const QString path = QDir::cleanPath(f);
+        out.append(known.value(path.toLower(), FileMeta{path, 0, QString()}));
+    }
+    return out;
+}
+
+void MainWindow::setRatingFor(const QStringList& filesIn, int rating) {
+    QStringList files;
+    for (const QString& f : filesIn)
+        files << QDir::cleanPath(f);
+    if (files.isEmpty())
+        return;
+    UndoStep step;
+    step.kind = UndoStep::MetaChanged;
+    step.text = rating > 0 ? tr("Rate %n file(s)", nullptr, static_cast<int>(files.size()))
+                           : tr("Clear rating of %n file(s)", nullptr, static_cast<int>(files.size()));
+    step.metas = metaSnapshot(files);
+    QString err;
+    if (!m_manager->setRating(files, rating, &err)) {
+        QMessageBox::warning(this, tr("Rating"), err);
+        return;
+    }
+    pushUndo(step);
+    statusBar()->showMessage(rating > 0 ? tr("Rated %1").arg(QString(rating, QChar(0x2605)))
+                                        : tr("Rating cleared"),
+                             3000);
+}
+
+void MainWindow::setNoteFor(const QStringList& filesIn, const QString& note) {
+    QStringList files;
+    for (const QString& f : filesIn)
+        files << QDir::cleanPath(f);
+    if (files.isEmpty())
+        return;
+    UndoStep step;
+    step.kind = UndoStep::MetaChanged;
+    step.text = tr("Edit note of %n file(s)", nullptr, static_cast<int>(files.size()));
+    step.metas = metaSnapshot(files);
+    QString err;
+    if (!m_manager->setNote(files, note, &err)) {
+        QMessageBox::warning(this, tr("Note"), err);
+        return;
+    }
+    pushUndo(step);
+    statusBar()->showMessage(note.trimmed().isEmpty() ? tr("Note removed") : tr("Note saved"), 3000);
+}
+
+void MainWindow::rateSelected(int rating) {
+    QStringList files, dirs;
+    splitSelection(&files, &dirs);
+    if (files.isEmpty()) {
+        statusBar()->showMessage(dirs.isEmpty() ? tr("Select one or more files first.")
+                                                : tr("Folders cannot be rated, only files."),
+                                 4000);
+        return;
+    }
+    setRatingFor(files, rating);
+}
+
+void MainWindow::editNoteOfSelected() {
+    QStringList files, dirs;
+    splitSelection(&files, &dirs);
+    if (files.isEmpty()) {
+        statusBar()->showMessage(dirs.isEmpty() ? tr("Select one or more files first.")
+                                                : tr("Folders cannot have notes, only files."),
+                                 4000);
+        return;
+    }
+    m_preview->flushNote();
+    const QList<FileMeta> before = metaSnapshot(files);
+    // Start from the common note, if all files share one.
+    QString current = before.first().note;
+    for (const FileMeta& m : before)
+        if (m.note != current)
+            current.clear();
+    bool ok = false;
+    const QString note = QInputDialog::getMultiLineText(
+        this, tr("Note"),
+        files.size() == 1 ? tr("Note for %1 (empty removes it):").arg(QFileInfo(files.first()).fileName())
+                          : tr("Note for %n files (replaces their notes; empty removes them):", nullptr,
+                               static_cast<int>(files.size())),
+        current, &ok);
+    if (ok)
+        setNoteFor(files, note);
+}
+
+void MainWindow::addRatingMenu(QMenu* menu, bool shortcuts) {
+    QMenu* sub = menu->addMenu(tr("&Rating"));
+    for (int i = 5; i >= 0; --i) {
+        const QKeySequence key(Qt::CTRL | static_cast<Qt::Key>(Qt::Key_0 + i));
+        QString text = i > 0 ? QString(i, QChar(0x2605)) : tr("Clear rating");
+        if (!shortcuts)
+            text += QLatin1Char('\t') + key.toString(QKeySequence::NativeText);
+        QAction* a = sub->addAction(text, this, [this, i] { rateSelected(i); });
+        if (shortcuts)
+            a->setShortcut(key);
+    }
 }
 
 // ---------------------------------------------------------------------------
