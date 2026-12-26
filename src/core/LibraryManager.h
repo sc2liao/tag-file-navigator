@@ -57,6 +57,10 @@ public:
     bool tagFiles(const QStringList& absPaths, const QStringList& tags, QString* err);
     void untag(const QList<FileRecord>& rows, const QStringList& tags);
     void removeFiles(const QList<FileRecord>& rows);
+    // Star rating (0 clears) / note ("" clears). Like tagFiles, a file gets a row
+    // in its library if needed. Return false and set err if a library is offline.
+    bool setRating(const QStringList& absPaths, int rating, QString* err);
+    bool setNote(const QStringList& absPaths, const QString& note, QString* err);
 
     // Files or folders were moved, renamed (copied=false) or copied (copied=true)
     // on disk: make the tags follow. Each pair is (old path, new path); a folder
@@ -71,11 +75,17 @@ public:
     void removeTagsByPath(const QList<QPair<QString, QStringList>>& pathTags);
     // Tags of every tagged file at or below the given paths (for undo snapshots).
     QList<QPair<QString, QStringList>> tagsUnder(const QStringList& paths) const;
+    // Rating and note of each file at or below the paths that has one of them.
+    QList<FileMeta> metaUnder(const QStringList& paths) const;
+    // Sets rating and note of each file exactly as given (zero / empty clear them).
+    void restoreMeta(const QList<FileMeta>& metas);
 
     // Tag management in every online library. Returns the names of enabled
     // libraries that are offline now (they are not changed).
     QStringList renameTag(const QString& from, const QString& to);
     QStringList deleteTag(const QString& name);
+    // Colour of a tag in every online library ("" clears it).
+    QStringList setTagColor(const QString& name, const QString& color);
 
     // Check for missing files and find moved/renamed ones again (all online
     // libraries). verbose: report the missing count (the "Check files" menu).

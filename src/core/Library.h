@@ -34,6 +34,9 @@ public:
     void relinkMissing(QStringList dirs);
     void renameTag(QString from, QString to);
     void deleteTag(QString name);
+    void setTagColor(QString name, QString color);
+    void setRating(QStringList paths, int rating);
+    void setNote(QStringList paths, QString note);
     // Missing-file check plus automatic re-link of moved/renamed files.
     // verbose: also report the number of files still missing.
     void autoMaintain(bool verbose);
@@ -104,6 +107,9 @@ public:
     void relinkMissing(const QStringList& dirs);
     void renameTag(const QString& from, const QString& to);
     void deleteTag(const QString& name);
+    void setTagColor(const QString& name, const QString& color);
+    void setRating(const QStringList& absPaths, int rating);
+    void setNote(const QStringList& absPaths, const QString& note);
     void autoMaintain(bool verbose);
     void exportJson(const QString& file, bool silent);
 

@@ -3,6 +3,7 @@
 #include "core/Types.h"
 
 #include <QAbstractTableModel>
+#include <QHash>
 
 namespace tagnav {
 
@@ -12,12 +13,14 @@ namespace tagnav {
 class FileTableModel : public QAbstractTableModel {
     Q_OBJECT
 public:
-    enum Column { Name, Tags, Folder, Size, Modified, LibraryName, ColumnCount };
+    enum Column { Name, Tags, Rating, Folder, Size, Modified, LibraryName, Note, ColumnCount };
 
     explicit FileTableModel(QObject* parent = nullptr);
 
     void setRows(const QList<FileRecord>& rows);
     const FileRecord& at(int row) const { return m_rows.at(row); }
+    // Colour of each tag, keyed by lower-case name. Names not listed have no colour.
+    void setTagColors(const QHash<QString, QString>& colors);
 
     int rowCount(const QModelIndex& parent = {}) const override;
     int columnCount(const QModelIndex& parent = {}) const override;
@@ -26,6 +29,7 @@ public:
 
 private:
     QList<FileRecord> m_rows;
+    QHash<QString, QString> m_tagColors;
 };
 
 }  // namespace tagnav

@@ -19,11 +19,21 @@ struct FileRecord {
     qint64 mtime = 0;        // seconds since epoch
     bool missing = false;    // file was not found at last check
     QStringList tags;
+    int rating = 0;          // 0 = no rating, 1..5 stars
+    QString note;            // free text, may be empty
 };
 
 struct TagInfo {
     QString name;
     int count = 0;
+    QString color;  // "#RRGGBB", or empty for no color
+};
+
+// Rating and note of one file, by path (undo snapshots, moves between libraries).
+struct FileMeta {
+    QString path;
+    int rating = 0;
+    QString note;
 };
 
 enum class MatchMode { All, Any };
@@ -32,7 +42,8 @@ struct QueryParams {
     QStringList tags;           // must have (all or any, see mode)
     QStringList excludeTags;    // must NOT have any of these
     MatchMode mode = MatchMode::All;
-    QString nameFilter;
+    QString nameFilter;         // matches the file name or the note
+    int minRating = 0;          // only files with at least this many stars
 };
 
 }  // namespace tagnav

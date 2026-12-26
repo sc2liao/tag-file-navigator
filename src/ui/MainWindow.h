@@ -13,6 +13,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
+class QMenu;
 class QSortFilterProxyModel;
 class QTableView;
 class QTabWidget;
@@ -21,6 +22,7 @@ class QTimer;
 namespace tagnav {
 
 class FileTableModel;
+class FolderFilterProxy;
 class FolderModel;
 class LibraryManager;
 class PreviewPane;
@@ -29,6 +31,10 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     explicit MainWindow(LibraryManager* manager, QWidget* parent = nullptr);
+
+    // Files/folders handed over from outside (command line, Explorer "Send to",
+    // a second start of the program): brings the window up and asks for tags.
+    void handleExternalPaths(const QStringList& paths);
 
 protected:
     void changeEvent(QEvent* event) override;
@@ -89,7 +95,8 @@ private:
 
     // Undo (Ctrl+Z) for file operations and tag edits made in this app.
     struct UndoStep {
-        enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved, TagsReplaced, TagRespelled };
+        enum Kind { FileMove, FileCopy, Recycle, TagsAdded, TagsRemoved, TagsReplaced, TagRespelled,
+                    TagColor, MetaChanged };
         Kind kind = FileMove;
         QString text;                                // e.g. "Move 3 item(s)"
         QList<QPair<QString, QString>> pairs;        // FileMove / FileCopy: (old, new)
@@ -97,8 +104,18 @@ private:
         QList<QPair<QString, QStringList>> pathTags; // tags to put back (Recycle, TagsRemoved)
                                                      // or take off (TagsAdded, TagsReplaced)
         QList<QPair<QString, QStringList>> pathTags2;// TagsReplaced: tags to put back afterwards
-        QString from, to;                            // TagRespelled: case-only rename
+        QString from, to;                            // TagRespelled: case-only rename;
+                                                     // TagColor: tag name, previous colour
+        QList<FileMeta> metas;                       // ratings/notes to put back (MetaChanged, Recycle)
     };
+    // Ratings and notes, with undo.
+    void setRatingFor(const QStringList& files, int rating);
+    void setNoteFor(const QStringList& files, const QString& note);
+    void rateSelected(int rating);
+    void editNoteOfSelected();
+    // shortcuts: real Ctrl+0..5 shortcuts (menu bar); otherwise only shown as a hint.
+    void addRatingMenu(QMenu* menu, bool shortcuts);
+    QList<FileMeta> metaSnapshot(const QStringList& files) const;
     // Tag list: tick = must have, "excluded" = must NOT have (right-click).
     QStringList excludedTags() const;
     void setTagExcluded(QListWidgetItem* item, bool excluded);
@@ -109,6 +126,15 @@ private:
     // Tag management (the work behind the Manage tags window), with undo.
     void renameTags(const QStringList& from, const QString& to);
     void deleteTags(const QStringList& names);
+    void setTagColorFor(const QString& name, const QString& color);
+    void applyTagColors(const QList<tagnav::TagInfo>& tags);
+
+    // Tagged files: act on the selection or on every result.
+    QStringList resultPaths(bool allResults) const;
+    void copyResultPaths(bool allResults);
+    void copyResultsToFolder(bool allResults);
+    void zipResults(bool allResults);
+    void zipFiles(const QStringList& paths, const QString& zipPath);
 
     // Saved searches (per computer, in the settings file).
     struct SavedSearch {
@@ -116,6 +142,7 @@ private:
         QStringList include, exclude;
         int mode = 0;  // MatchMode
         QString nameFilter;
+        int minRating = 0;
     };
     void loadSavedSearches();
     void storeSavedSearches();
@@ -125,6 +152,11 @@ private:
     void applySavedSearch(int index);
     QString describe(const SavedSearch& s) const;
     void renameInSavedSearches(const QStringList& from, const QString& to);
+
+    // Explorer "Send to" entry (a shortcut to this program).
+    QString sendToShortcut() const;
+    void setSendToEntry(bool on);
+    void processExternalPaths();
 
     void pushUndo(const UndoStep& step);
     void updateUndoAction();
@@ -151,6 +183,7 @@ private:
     QLineEdit* m_tagSearch;
     QLineEdit* m_nameEdit;
     QComboBox* m_mode;
+    QComboBox* m_minRating = nullptr;
     PreviewPane* m_preview;
     QLabel* m_libStatus;
     QWidget* m_busyWidget = nullptr;  // "Saving tags..." indicator in the status bar
@@ -158,7 +191,8 @@ private:
     QTimer* m_nameTimer;
     QTabWidget* m_tabs = nullptr;
     FolderModel* m_folderModel = nullptr;
-    QSortFilterProxyModel* m_folderProxy = nullptr;
+    FolderFilterProxy* m_folderProxy = nullptr;
+    QComboBox* m_browseFilter = nullptr;  // All / Untagged only / Tagged only
     QTableView* m_folderView = nullptr;
     QLineEdit* m_pathEdit = nullptr;
     QAction* m_actOpen = nullptr;
@@ -174,6 +208,7 @@ private:
     QDockWidget* m_previewDock = nullptr;
     QAction* m_actUndo = nullptr;
     QList<UndoStep> m_undo;
+    QStringList m_externalPaths;  // waiting until no dialog is open
     QStringList m_clipPaths;  // Browse tab clipboard (internal, so tags can follow)
     bool m_clipCut = false;
     int m_tagCount = 0;

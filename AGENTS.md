@@ -38,7 +38,7 @@ so the unit tests run anywhere Qt 6 is installed. Debian/Ubuntu:
 then `cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure`.
 (The GUI target also builds if Qt Widgets dev files are present, but it cannot be run headless.)
 
-Required packages in short: Qt 6.5+ (Core, Gui, Widgets, Sql with the SQLite driver, Test),
+Required packages in short: Qt 6.5+ (Core, Gui, Widgets, Sql with the SQLite driver, Network, Test),
 CMake 3.21+, a C++17 compiler (MinGW 13 or MSVC 2022+), Ninja recommended. No other dependencies.
 `pip`/`npm` are not used.
 
@@ -59,10 +59,12 @@ src/core/Library.*         UI-thread handle + LibraryWorker on its own QThread. 
 src/core/LibraryManager.*  All libraries: routing by path, merged results/tags, USB detection, QSettings, backups.
 src/core/DriveWatcher.*    WM_DEVICECHANGE (debounced) + 5 s poll.
 src/core/platform.*        Win32: volume serial, NTFS file id, show in Explorer. Neutral stubs elsewhere.
-src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation) + "Open with" dialog.
+src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation), "Open with" dialog,
+                           "Send to" shortcut (IShellLinkW), AllowSetForegroundWindow.
                            Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
-src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel, PreviewPane, TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder).
-tests/test_librarydb.cpp   Database-layer tests.
+src/core/ZipArchive.*      Stored (uncompressed) ZIP writer for "Zip selected / all results". No dependency.
+src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel (+ FolderFilterProxy), PreviewPane, ShellPreview (Windows preview handlers), TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder), TagChips (tag colours, swatches, chip delegate).
+tests/test_librarydb.cpp   Database-layer tests (+ migration from schema 1, tag colours, ratings/notes, zip round trip).
 build_local.ps1            One-step local MinGW build.
 ```
 
@@ -79,7 +81,8 @@ build_local.ps1            One-step local MinGW build.
 4. **Paths.** USB-style library (db inside a `.tagnav` folder): paths stored *relative to the drive
    root*, never the drive letter; the drive is recognised by volume serial number. Other libraries:
    absolute paths. Use forward slashes and `QDir::cleanPath` internally; `rel_path` is `COLLATE NOCASE`.
-5. **Only tagged files are stored.** A file with no tags is deleted from the library; unused tags too.
+5. **Only files with something to keep are stored.** A file with no tags, no rating and no note is
+   deleted from the library (`cleanupOrphans`); unused tags too.
 6. **USB-safe SQLite settings:** `journal_mode=DELETE` (not WAL), `synchronous=FULL`, short
    transactions, `foreign_keys=ON`.
 7. **Never modify a foreign SQLite file.** `open(create=false)` requires the `meta` row `app='tagnav'`.
@@ -102,8 +105,13 @@ build_local.ps1            One-step local MinGW build.
 - Edits made while a library is offline are refused with a message, not queued.
 - No JSON import: the only JSON is the automatic backup of local libraries (`%APPDATA%/TagNavigator/backups`),
   a readable copy for manual recovery. USB libraries need none (the db travels with the drive).
-- Preview supports images only (next: PDF via `QPdfView`, text, video via `QMediaPlayer`).
-- Image preview and `GetVolumeInformation` run on the UI thread.
+- Preview: images and text (first 256 KB; known text extensions, or any file that decodes as text
+  with hardly any control characters) are read on a worker thread (`PreviewPane::startDecode`,
+  120 ms debounce, results for an older selection are dropped). PDF, Office and other types use the
+  preview handlers installed in Windows (`ShellPreview`: IPreviewHandler, out of process first,
+  stream opened with deny-none sharing), switchable in View > Document previews (default on).
+  `PreviewPane::releaseFile` is called before file operations and undo. No video/audio preview.
+  Metadata text and `GetVolumeInformation` are still on the UI thread.
 - Browse-tab file operations run the shell's IFileOperation on the UI thread (the shell shows its own
   progress window; the main window does not repaint during a long cross-drive move).
 - Files moved/renamed outside the app are found again automatically (`LibraryWorker::autoMaintain` =
@@ -115,6 +123,16 @@ build_local.ps1            One-step local MinGW build.
   match still need *Re-link missing files*.
 - Search: ticked tags = must have (AND/OR), excluded tags (right-click, `QueryParams::excludeTags`) =
   must NOT have. Saved searches live in the per-computer settings (`savedSearches` array).
+- Tag colours (schema v2, `tags.color` = "#RRGGBB" or ""): tag-list right-click > Color, palette only.
+  Shown as swatches in the tag lists and as coloured chips in the Tags columns (`TagChipDelegate`).
+  A merge keeps the surviving tag's colour, or takes the old one's if it had none. Undo via
+  `UndoStep::TagColor`. Colours are not in the JSON backup.
+- Browse tab "All files / Untagged only / Tagged only" (`FolderFilterProxy`): hides files only, folders
+  always stay. Changing it does not re-read the folder; `MainWindow::onAllFiles` calls `refilter()`.
+- Tagged tab right-click: copy path(s) (or of all results), copy selection / all results to a folder
+  (`runFileOp(Copy)`, so tags follow the copies, as in Browse), zip selection / all results
+  (`writeZip` in `core/ZipArchive.*`: stored entries, 4 GB / 65535-file limits, runs on a helper thread
+  with a Cancel dialog; writes `<name>.zip.part` then renames).
 - Tag manager (`TagManagerDialog`; Tags menu or tag-list right-click): rename / merge
   (`LibraryDb::renameTag`) and delete (`LibraryDb::deleteTag`) in every online library; offline
   libraries are reported, not queued. Undo via `UndoStep::TagsReplaced` / `TagRespelled` / `TagsRemoved`.
@@ -122,9 +140,24 @@ build_local.ps1            One-step local MinGW build.
   `MainWindow::collectFiles`, progress window with Cancel; hidden files and `.tagnav` skipped); remove
   actions on a folder apply to the tagged files below it. Library jobs are counted (`Library::isBusy`)
   and the status bar shows "Updating tags..." while they run longer than 0.5 s.
+- Single instance (`main.cpp`, QLocalServer per user): a second start passes its command-line paths
+  to the running copy (`MainWindow::handleExternalPaths`, waits while a dialog is open) and quits.
+  Tools > Add to Explorer's "Send to" menu writes `%APPDATA%\Microsoft\Windows\SendTo\Tag Navigator.lnk`;
+  files/folders sent there are tagged (folders: every file below). If the shortcut's target no longer
+  exists, it is pointed at the running copy on start.
 - Undo (Ctrl+Z, `MainWindow::undo`) covers file operations and tag edits made in this app, newest first,
   up to 30 steps, for this session only. No redo. Permanent delete cannot be undone.
 - If filename search becomes slow at scale, add SQLite FTS5 (needs a schema version bump).
+- Ratings and notes (schema v3, `files.rating` 0..5, `files.note`): preview pane (stars, note editor
+  that saves 1.5 s after typing stops or on focus loss), Tags menu > Rating (Ctrl+0..5), right-click
+  > Rating / Edit note. The name filter also searches notes; "minimum rating" combo in the Tags dock
+  (`QueryParams::minRating`, also in saved searches). Ratings/notes follow moves and copies
+  (`LibraryManager::pathsMoved` -> `restoreMeta`), come back with a Recycle Bin undo, and are in the
+  JSON backup. "Remove all tags" keeps them. Undo via `UndoStep::MetaChanged`.
+- Schema is v3 (v2: tags.color, v3: files.rating/note). A library opened by this build is upgraded in
+  place and then refused by older builds ("created by a newer version"), including USB libraries used
+  on other PCs. Update every computer that shares a library. A read-only older database cannot be
+  upgraded and goes Offline.
 
 ## Environment notes for AI tools
 

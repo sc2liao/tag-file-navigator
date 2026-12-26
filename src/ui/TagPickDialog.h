@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QHash>
 #include <QStringList>
 
 class QLineEdit;
@@ -17,6 +18,8 @@ public:
                   bool allowNew, QWidget* parent = nullptr);
 
     QStringList selectedTags() const;
+    // Colour swatches next to the tags: lower-case tag name -> "#RRGGBB".
+    void setTagColors(const QHash<QString, QString>& colors);
 
 private:
     QListWidget* m_list;

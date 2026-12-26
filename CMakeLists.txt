@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Sql)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Sql Network)
 find_package(Qt6 QUIET COMPONENTS Test)
 
 # ---------------------------------------------------------------------------
@@ -26,6 +26,8 @@ add_library(tagnav_core STATIC
     src/core/DriveWatcher.cpp
     src/core/fileops.h
     src/core/fileops.cpp
+    src/core/ZipArchive.h
+    src/core/ZipArchive.cpp
 )
 target_include_directories(tagnav_core PUBLIC src)
 target_link_libraries(tagnav_core PUBLIC Qt6::Core Qt6::Gui Qt6::Sql)
@@ -58,8 +60,16 @@ qt_add_executable(TagNavigator WIN32
     src/ui/LibraryDialog.cpp
     src/ui/TagManagerDialog.h
     src/ui/TagManagerDialog.cpp
+    src/ui/TagChips.h
+    src/ui/TagChips.cpp
+    src/ui/ShellPreview.h
+    src/ui/ShellPreview.cpp
 )
-target_link_libraries(TagNavigator PRIVATE tagnav_core Qt6::Widgets)
+target_link_libraries(TagNavigator PRIVATE tagnav_core Qt6::Widgets Qt6::Network)
+if(WIN32)
+    # Document previews through the Windows preview handlers (AssocQueryString, streams)
+    target_link_libraries(TagNavigator PRIVATE shlwapi)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests (only built when Qt6::Test is available)

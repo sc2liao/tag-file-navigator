@@ -11,6 +11,10 @@
 #include <QLocale>
 #include <QMimeData>
 
+#include "TagChips.h"
+
+#include <utility>
+
 namespace tagnav {
 
 namespace {
@@ -23,6 +27,29 @@ FolderModel::FolderModel(QObject* parent) : QAbstractTableModel(parent) {}
 
 QString FolderModel::keyFor(const QString& path) {
     return QDir::cleanPath(path).toLower();
+}
+
+FolderFilterProxy::FolderFilterProxy(QObject* parent) : QSortFilterProxyModel(parent) {}
+
+void FolderFilterProxy::setTagFilter(TagFilter filter) {
+    if (m_filter == filter)
+        return;
+    m_filter = filter;
+    invalidateFilter();
+}
+
+bool FolderFilterProxy::filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const {
+    Q_UNUSED(sourceParent);
+    if (m_filter == TagFilter::All)
+        return true;
+    const auto* model = qobject_cast<const FolderModel*>(sourceModel());
+    if (!model || sourceRow < 0 || sourceRow >= model->rowCount())
+        return true;
+    const FolderModel::Entry& e = model->entryAt(sourceRow);
+    if (e.isDir)
+        return true;  // folders stay, so the user can still navigate
+    const bool tagged = model->isTagged(e);
+    return m_filter == TagFilter::Tagged ? tagged : !tagged;
 }
 
 bool FolderModel::setFolder(const QString& dirIn) {
@@ -58,11 +85,21 @@ void FolderModel::refresh() {
         setFolder(dir);
 }
 
-void FolderModel::setTagged(const QHash<QString, FileRecord>& tagged) {
-    m_tagged = tagged;
+void FolderModel::setTagged(QHash<QString, FileRecord> tagged) {
+    m_tagged = std::move(tagged);  // moved, not copied: this can be many thousands of files
     rebuildDirSummaries();
     if (!m_entries.isEmpty())
+        emit dataChanged(index(0, Tags), index(static_cast<int>(m_entries.size()) - 1, Rating));
+}
+
+void FolderModel::setTagColors(const QHash<QString, QString>& colors) {
+    m_tagColors = colors;
+    if (!m_entries.isEmpty())
         emit dataChanged(index(0, Tags), index(static_cast<int>(m_entries.size()) - 1, Tags));
+}
+
+bool FolderModel::isTagged(const Entry& entry) const {
+    return !tagsOf(entry).isEmpty();
 }
 
 FileRecord FolderModel::recordFor(const Entry& entry) const {
@@ -97,8 +134,8 @@ void FolderModel::rebuildDirSummaries() {
     QHash<QString, QHash<QString, QPair<QString, int>>> counts;  // child -> lower tag -> (tag, n)
     for (auto it = m_tagged.constBegin(); it != m_tagged.constEnd(); ++it) {
         const QString& key = it.key();
-        if (!key.startsWith(prefix))
-            continue;
+        if (!key.startsWith(prefix) || it.value().tags.isEmpty())
+            continue;  // outside, or only rated / with a note
         const qsizetype slash = key.indexOf(QLatin1Char('/'), prefix.size());
         if (slash < 0)
             continue;  // a file directly in this folder, not below a child folder
@@ -183,6 +220,12 @@ QVariant FolderModel::data(const QModelIndex& index, int role) const {
                 return it != m_dirSummaries.constEnd() ? summaryText(it.value()) : QString();
             }
             return tagsOf(e).join(QStringLiteral(", "));
+        case Rating: {
+            if (e.isDir)
+                return QString();
+            const auto it = m_tagged.constFind(keyFor(e.absPath));
+            return it != m_tagged.constEnd() ? QString(it.value().rating, QChar(0x2605)) : QString();
+        }
         case Size:
             return e.isDir ? QString() : QLocale().formattedDataSize(e.size);
         case Modified:
@@ -201,6 +244,10 @@ QVariant FolderModel::data(const QModelIndex& index, int role) const {
             return (e.isDir ? QStringLiteral("0") : QStringLiteral("1")) + e.name.toLower();
         case Tags:
             return tagsOf(e).join(QLatin1Char(',')).toLower();
+        case Rating: {
+            const auto it = m_tagged.constFind(keyFor(e.absPath));
+            return e.isDir || it == m_tagged.constEnd() ? -1 : it.value().rating;
+        }
         case Size:
             return e.isDir ? qint64(-1) : e.size;
         case Modified:
@@ -213,6 +260,10 @@ QVariant FolderModel::data(const QModelIndex& index, int role) const {
     case Qt::DecorationRole:
         if (index.column() == Name)
             return iconFor(e);
+        break;
+    case tagchips::ChipsRole:
+        if (index.column() == Tags && !e.isDir)
+            return tagchips::chipsFor(tagsOf(e), m_tagColors);
         break;
     case Qt::TextAlignmentRole:
         if (index.column() == Size)
@@ -235,6 +286,11 @@ QVariant FolderModel::data(const QModelIndex& index, int role) const {
             if (it != m_dirSummaries.constEnd())
                 return summaryTip(it.value());
         }
+        if (!e.isDir) {
+            const auto it = m_tagged.constFind(keyFor(e.absPath));
+            if (it != m_tagged.constEnd() && !it.value().note.isEmpty())
+                return QDir::toNativeSeparators(e.absPath) + QStringLiteral("\n\n") + it.value().note;
+        }
         return QDir::toNativeSeparators(e.absPath);
     }
     return {};
@@ -248,6 +304,8 @@ QVariant FolderModel::headerData(int section, Qt::Orientation orientation, int r
         return tr("Name");
     case Tags:
         return tr("Tags");
+    case Rating:
+        return tr("Rating");
     case Size:
         return tr("Size");
     case Modified:
