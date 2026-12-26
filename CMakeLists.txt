@@ -62,8 +62,14 @@ qt_add_executable(TagNavigator WIN32
     src/ui/TagManagerDialog.cpp
     src/ui/TagChips.h
     src/ui/TagChips.cpp
+    src/ui/ShellPreview.h
+    src/ui/ShellPreview.cpp
 )
 target_link_libraries(TagNavigator PRIVATE tagnav_core Qt6::Widgets)
+if(WIN32)
+    # Document previews through the Windows preview handlers (AssocQueryString, streams)
+    target_link_libraries(TagNavigator PRIVATE shlwapi)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests (only built when Qt6::Test is available)

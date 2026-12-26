@@ -71,6 +71,12 @@ void applySelectionStyle(QTableView* view) {
         "QTableView::item:hover:!selected { background: rgba(10, 100, 214, 40); }"));
 }
 
+// The per-computer settings file.
+QSettings appSettings() {
+    return QSettings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
+                     QStringLiteral("TagNavigator"));
+}
+
 bool pathIsUnder(const QString& path, const QString& dir) {
     if (!path.startsWith(dir, Qt::CaseInsensitive))
         return false;
@@ -321,6 +327,21 @@ void MainWindow::buildMenus() {
     QAction* showPreview = m_previewDock->toggleViewAction();
     showPreview->setText(tr("&Preview panel (right)"));
     view->addAction(showPreview);
+    view->addSeparator();
+    QAction* docPreviews = view->addAction(tr("&Document previews (PDF, Office, …)"));
+    docPreviews->setCheckable(true);
+    docPreviews->setToolTip(tr("Show PDF, Word, Excel and other files in the preview panel with the "
+                               "preview programs installed in Windows (as in Explorer)"));
+    {
+        const QSettings s = appSettings();
+        docPreviews->setChecked(s.value(QStringLiteral("view/documentPreviews"), true).toBool());
+    }
+    m_preview->setDocumentPreviews(docPreviews->isChecked());
+    connect(docPreviews, &QAction::toggled, this, [this](bool on) {
+        m_preview->setDocumentPreviews(on);
+        QSettings s = appSettings();
+        s.setValue(QStringLiteral("view/documentPreviews"), on);
+    });
     view->addSeparator();
     view->addAction(tr("&Show all panels"), this, [this] {
         m_tagDock->show();
@@ -611,12 +632,6 @@ void MainWindow::clearTagSelection() {
 // saved searches
 // ---------------------------------------------------------------------------
 
-namespace {
-QSettings appSettings() {
-    return QSettings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
-                     QStringLiteral("TagNavigator"));
-}
-}  // namespace
 
 void MainWindow::loadSavedSearches() {
     QSettings s = appSettings();
@@ -1826,6 +1841,7 @@ void MainWindow::runFileOp(platform::FileOp op, const QStringList& sources, cons
     const QList<FileMeta> metaBefore =
         op == platform::FileOp::Recycle ? m_manager->metaUnder(sources) : QList<FileMeta>();
 
+    m_preview->releaseFile();  // a document preview may hold the file open
     const platform::FileOpResult res =
         platform::fileOperation(op, sources, target, static_cast<quintptr>(winId()));
 
@@ -1927,6 +1943,7 @@ void MainWindow::undo() {
     }
     const UndoStep step = m_undo.takeLast();
     updateUndoAction();
+    m_preview->releaseFile();
     const auto hwnd = static_cast<quintptr>(winId());
     QString error;
 

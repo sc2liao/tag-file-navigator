@@ -62,7 +62,7 @@ src/core/platform.*        Win32: volume serial, NTFS file id, show in Explorer.
 src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation) + "Open with" dialog.
                            Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
 src/core/ZipArchive.*      Stored (uncompressed) ZIP writer for "Zip selected / all results". No dependency.
-src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel (+ FolderFilterProxy), PreviewPane, TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder), TagChips (tag colours, swatches, chip delegate).
+src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel (+ FolderFilterProxy), PreviewPane, ShellPreview (Windows preview handlers), TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder), TagChips (tag colours, swatches, chip delegate).
 tests/test_librarydb.cpp   Database-layer tests (+ migration from schema 1, tag colours, ratings/notes, zip round trip).
 build_local.ps1            One-step local MinGW build.
 ```
@@ -104,9 +104,13 @@ build_local.ps1            One-step local MinGW build.
 - Edits made while a library is offline are refused with a message, not queued.
 - No JSON import: the only JSON is the automatic backup of local libraries (`%APPDATA%/TagNavigator/backups`),
   a readable copy for manual recovery. USB libraries need none (the db travels with the drive).
-- Preview supports images only (next: PDF via `QPdfView`, text, video via `QMediaPlayer`).
-- Image decoding runs on a worker thread (`PreviewPane::startDecode`, 120 ms debounce, results for an
-  older selection are dropped). Metadata text and `GetVolumeInformation` are still on the UI thread.
+- Preview: images and text (first 256 KB; known text extensions, or any file that decodes as text
+  with hardly any control characters) are read on a worker thread (`PreviewPane::startDecode`,
+  120 ms debounce, results for an older selection are dropped). PDF, Office and other types use the
+  preview handlers installed in Windows (`ShellPreview`: IPreviewHandler, out of process first,
+  stream opened with deny-none sharing), switchable in View > Document previews (default on).
+  `PreviewPane::releaseFile` is called before file operations and undo. No video/audio preview.
+  Metadata text and `GetVolumeInformation` are still on the UI thread.
 - Browse-tab file operations run the shell's IFileOperation on the UI thread (the shell shows its own
   progress window; the main window does not repaint during a long cross-drive move).
 - Files moved/renamed outside the app are found again automatically (`LibraryWorker::autoMaintain` =
