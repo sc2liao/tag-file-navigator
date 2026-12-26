@@ -32,6 +32,11 @@ public:
     void relocate(QList<QPair<qint64, QString>> moves);
     void checkFiles();
     void relinkMissing(QStringList dirs);
+    void renameTag(QString from, QString to);
+    void deleteTag(QString name);
+    // Missing-file check plus automatic re-link of moved/renamed files.
+    // verbose: also report the number of files still missing.
+    void autoMaintain(bool verbose);
     void exportTo(QString file, QString displayName, bool silent);
 
 signals:
@@ -47,6 +52,9 @@ private:
     void fail(const QString& err);
 
     LibraryDb m_db;
+    // Folder search of autoMaintain is repeated only when something changed.
+    int m_lastSearchedMissing = -1;
+    qint64 m_lastFolderSearch = 0;  // msecs since epoch
     QString m_libId;
     QString m_path;
 };
@@ -94,6 +102,9 @@ public:
     void relocate(const QList<QPair<qint64, QString>>& moves);  // files moved/renamed on disk
     void checkFiles();
     void relinkMissing(const QStringList& dirs);
+    void renameTag(const QString& from, const QString& to);
+    void deleteTag(const QString& name);
+    void autoMaintain(bool verbose);
     void exportJson(const QString& file, bool silent);
 
 signals:

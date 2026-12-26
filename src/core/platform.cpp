@@ -100,6 +100,72 @@ QString fileKey(const QString& path) {
 #endif
 }
 
+QHash<QString, QString> localVolumes() {
+    QHash<QString, QString> out;
+#ifdef Q_OS_WIN
+    for (const QFileInfo& d : QDir::drives()) {
+        const QString root = d.absoluteFilePath();  // "E:/"
+        const QString native = QDir::toNativeSeparators(root);
+        const UINT type = GetDriveTypeW(wide(native));
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE)
+            continue;  // network / CD drives can be slow and have no stable ids
+        DWORD serial = 0;
+        if (GetVolumeInformationW(wide(native), nullptr, 0, &serial, nullptr, nullptr, nullptr, 0))
+            out.insert(QString::number(static_cast<qulonglong>(serial), 16), root);
+    }
+#endif
+    return out;
+}
+
+QString pathForFileKey(const QString& key, const QHash<QString, QString>& volumes) {
+#ifdef Q_OS_WIN
+    // key = "<volume serial hex>:<16 hex digits file id>" (see fileKey)
+    const qsizetype colon = key.indexOf(QLatin1Char(':'));
+    if (colon <= 0)
+        return QString();
+    const QString root = volumes.value(key.left(colon).toLower());
+    if (root.isEmpty())
+        return QString();
+    bool ok = false;
+    const qulonglong id = key.mid(colon + 1).toULongLong(&ok, 16);
+    if (!ok || id == 0)
+        return QString();
+
+    // Any handle on the volume serves as the "hint" for OpenFileById.
+    HANDLE vol = CreateFileW(wide(QDir::toNativeSeparators(root)), FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (vol == INVALID_HANDLE_VALUE)
+        return QString();
+    FILE_ID_DESCRIPTOR desc = {};
+    desc.dwSize = sizeof(desc);
+    desc.Type = FileIdType;
+    desc.FileId.QuadPart = static_cast<LONGLONG>(id);  // includes the NTFS sequence number,
+                                                       // so a reused record does not match
+    HANDLE h = OpenFileById(vol, &desc, FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            FILE_FLAG_BACKUP_SEMANTICS);
+    CloseHandle(vol);
+    if (h == INVALID_HANDLE_VALUE)
+        return QString();
+    wchar_t buf[4096];
+    const DWORD n = GetFinalPathNameByHandleW(h, buf, 4096, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0 || n >= 4096)
+        return QString();
+    QString path = QString::fromWCharArray(buf, static_cast<int>(n));
+    if (path.startsWith(QLatin1String("\\\\?\\UNC\\")))
+        return QString();
+    if (path.startsWith(QLatin1String("\\\\?\\")))
+        path = path.mid(4);
+    return QDir::cleanPath(QDir::fromNativeSeparators(path));
+#else
+    Q_UNUSED(key);
+    Q_UNUSED(volumes);
+    return QString();
+#endif
+}
+
 void showInFileManager(const QString& path) {
 #ifdef Q_OS_WIN
     const QString native = QDir::toNativeSeparators(path);

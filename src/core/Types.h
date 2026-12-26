@@ -29,7 +29,8 @@ struct TagInfo {
 enum class MatchMode { All, Any };
 
 struct QueryParams {
-    QStringList tags;
+    QStringList tags;           // must have (all or any, see mode)
+    QStringList excludeTags;    // must NOT have any of these
     MatchMode mode = MatchMode::All;
     QString nameFilter;
 };

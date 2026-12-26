@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QString>
 
 // Small OS-specific helpers. On non-Windows systems they return neutral values
@@ -23,6 +24,14 @@ bool hasStableFileIds(const QString& driveRoot);
 
 // NTFS file ID ("<volume serial>:<index>"), or empty if unavailable.
 QString fileKey(const QString& path);
+
+// Local fixed and removable drives: volume serial (as in fileKey) -> "E:/".
+QHash<QString, QString> localVolumes();
+
+// Where the file with this fileKey() is now (it may have been moved or renamed
+// anywhere on the same NTFS volume), or empty if it no longer exists.
+// `volumes` comes from localVolumes().
+QString pathForFileKey(const QString& key, const QHash<QString, QString>& volumes);
 
 // Open the file manager with the file selected (Windows Explorer).
 void showInFileManager(const QString& path);

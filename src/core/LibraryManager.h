@@ -49,6 +49,8 @@ public:
     void setQuery(const QueryParams& params);
     void reload();
     QStringList knownTags() const;
+    // Tags of all online libraries, merged by name (case-insensitive), with counts.
+    QList<TagInfo> mergedTags() const;
 
     // Edits (asynchronous). tagFiles returns false and sets err if a target
     // library is not available.
@@ -70,7 +72,18 @@ public:
     // Tags of every tagged file at or below the given paths (for undo snapshots).
     QList<QPair<QString, QStringList>> tagsUnder(const QStringList& paths) const;
 
+    // Tag management in every online library. Returns the names of enabled
+    // libraries that are offline now (they are not changed).
+    QStringList renameTag(const QString& from, const QString& to);
+    QStringList deleteTag(const QString& name);
+
+    // Check for missing files and find moved/renamed ones again (all online
+    // libraries). verbose: report the missing count (the "Check files" menu).
     void checkAll();
+    void maintainAll(bool verbose);
+    // Called when the user comes back to the window: runs maintainAll at most
+    // every couple of minutes, so changes made in Explorer are picked up.
+    void maintainSoon();
     void relinkAll(const QStringList& dirs);
 
     void saveSettings();
@@ -104,6 +117,7 @@ private:
     void emitAll();
     void writeBackups();
     bool usable(const Library* lib) const;
+    QStringList offlineNames() const;
     static QString safeFileName(const QString& s);
 
     QList<Library*> m_libs;
@@ -118,6 +132,8 @@ private:
     QHash<QString, QList<FileRecord>> m_allResults;  // library id -> all tagged files
     QTimer m_reloadTimer;
     QTimer m_backupTimer;
+    QTimer m_maintainTimer;     // periodic automatic re-link
+    qint64 m_lastMaintain = 0;  // msecs since epoch
     QString m_backupDir;
 };
 

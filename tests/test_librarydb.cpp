@@ -1,4 +1,5 @@
 #include "core/LibraryDb.h"
+#include "core/platform.h"
 
 #include <QDir>
 #include <QFile>
@@ -45,6 +46,10 @@ private slots:
     void rejectsForeignDatabase();
     void tagNamesAreCaseInsensitive();
     void relocateKeepsTags();
+    void excludeTags();
+    void renameAndMergeTags();
+    void deleteTagEverywhere();
+    void autoRelinkFindsMovedFiles();
 };
 
 void TestLibraryDb::tagAndQuery() {
@@ -278,6 +283,173 @@ void TestLibraryDb::relocateKeepsTags() {
     // A target outside the library root is skipped, not stored.
     QCOMPARE(db.relocate({{idA, "/definitely/outside/x.txt"}}, &err), 0);
     QCOMPARE(db.query(QueryParams(), &err).first().relPath, QStringLiteral("in/b.txt"));
+}
+
+void TestLibraryDb::excludeTags() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "2");
+    const QString c = makeFile(tmp.path(), "c.txt", "3");
+    LibraryDb db("t_exclude");
+    QString err;
+    QVERIFY(db.open(tmp.path() + "/lib.db", true, &err));
+    QVERIFY(db.addTags({a, b, c}, {"invoice"}, &err));
+    QVERIFY(db.addTags({b}, {"paid"}, &err));
+    QVERIFY(db.addTags({c}, {"Draft"}, &err));
+
+    QueryParams p;
+    p.tags = {"invoice"};
+    p.excludeTags = {"PAID"};  // case-insensitive
+    QCOMPARE(names(db.query(p, &err)), QStringList({"a.txt", "c.txt"}));
+
+    p.excludeTags = {"paid", "draft"};
+    QCOMPARE(names(db.query(p, &err)), QStringList({"a.txt"}));
+
+    // Only exclusions: every tagged file without those tags.
+    p = QueryParams();
+    p.excludeTags = {"paid"};
+    QCOMPARE(names(db.query(p, &err)), QStringList({"a.txt", "c.txt"}));
+
+    // Together with OR and the name filter.
+    p = QueryParams();
+    p.tags = {"paid", "draft"};
+    p.mode = MatchMode::Any;
+    p.excludeTags = {"draft"};
+    p.nameFilter = "b";
+    QCOMPARE(names(db.query(p, &err)), QStringList({"b.txt"}));
+    QVERIFY(err.isEmpty());
+}
+
+void TestLibraryDb::renameAndMergeTags() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "2");
+    LibraryDb db("t_rename");
+    QString err;
+    QVERIFY(db.open(tmp.path() + "/lib.db", true, &err));
+    QVERIFY(db.addTags({a}, {"invoices", "x"}, &err));
+    QVERIFY(db.addTags({b}, {"Invoice"}, &err));
+
+    // Plain rename to a new name.
+    QCOMPARE(db.renameTag("x", "  extra  ", &err), 1);
+    QueryParams p;
+    p.tags = {"extra"};
+    QCOMPARE(names(db.query(p, &err)), QStringList({"a.txt"}));
+
+    // Case-only change keeps the tag, new spelling.
+    QCOMPARE(db.renameTag("invoice", "INVOICE", &err), 1);
+    QStringList tagNames;
+    for (const TagInfo& t : db.allTags(&err))
+        tagNames << t.name;
+    QVERIFY(tagNames.contains("INVOICE"));
+
+    // Merge "invoices" into the existing "INVOICE": one tag with both files.
+    QCOMPARE(db.renameTag("invoices", "invoice", &err), 1);
+    const QList<TagInfo> tags = db.allTags(&err);
+    QCOMPARE(int(tags.size()), 2);  // "extra" and "INVOICE"
+    for (const TagInfo& t : tags)
+        if (t.name.compare("invoice", Qt::CaseInsensitive) == 0)
+            QCOMPARE(t.count, 2);
+    p.tags = {"invoice"};
+    QCOMPARE(names(db.query(p, &err)), QStringList({"a.txt", "b.txt"}));
+
+    // Merging when a file already has both tags must not fail or duplicate.
+    QVERIFY(db.addTags({a}, {"bill"}, &err));
+    QCOMPARE(db.renameTag("bill", "invoice", &err), 1);
+    QCOMPARE(db.query(p, &err).first().tags, QStringList({"extra", "INVOICE"}));
+
+    // Unknown tag: nothing happens. Empty new name: error.
+    QCOMPARE(db.renameTag("nope", "y", &err), 0);
+    QCOMPARE(db.renameTag("extra", "  ", &err), -1);
+    QVERIFY(!err.isEmpty());
+}
+
+void TestLibraryDb::deleteTagEverywhere() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "2");
+    LibraryDb db("t_deltag");
+    QString err;
+    QVERIFY(db.open(tmp.path() + "/lib.db", true, &err));
+    QVERIFY(db.addTags({a, b}, {"old"}, &err));
+    QVERIFY(db.addTags({a}, {"keep"}, &err));
+
+    QCOMPARE(db.deleteTag("OLD", &err), 2);
+    // b had only "old": it is no longer stored (only tagged files are kept).
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"a.txt"}));
+    QCOMPARE(int(db.allTags(&err).size()), 1);
+    QCOMPARE(db.deleteTag("old", &err), 0);
+}
+
+void TestLibraryDb::autoRelinkFindsMovedFiles() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "docs/a.txt", "alpha");
+    const QString b = makeFile(tmp.path(), "docs/b.txt", "bravo!");
+    const QString c = makeFile(tmp.path(), "docs/c.txt", "charlie");
+    LibraryDb db("t_autorelink");
+    QString err;
+    QVERIFY(db.open(tmp.path() + "/lib.db", true, &err));
+    QVERIFY(db.addTags({a}, {"ta"}, &err));
+    QVERIFY(db.addTags({b}, {"tb"}, &err));
+    QVERIFY(db.addTags({c}, {"tc"}, &err));
+
+    // Like Explorer: a is moved into a new subfolder, b is renamed in place,
+    // c is rewritten by an editor (new file, new id) under another name.
+    QVERIFY(QDir().mkpath(tmp.path() + "/docs/sub"));
+    QVERIFY(QFile::rename(a, tmp.path() + "/docs/sub/a.txt"));
+    QVERIFY(QFile::rename(b, tmp.path() + "/docs/b-renamed.txt"));
+    QVERIFY(QFile::copy(c, tmp.path() + "/docs/c-new.txt"));  // keeps the modified time
+    QVERIFY(QFile::remove(c));
+
+    int changed = 0;
+    QCOMPARE(db.checkFiles(&err, &changed), 3);
+    QCOMPARE(changed, 3);
+    QCOMPARE(db.autoRelink(&err), 3);
+    QVERIFY2(err.isEmpty(), qPrintable(err));
+
+    QHash<QString, QString> byTag;
+    for (const FileRecord& r : db.query(QueryParams(), &err)) {
+        QVERIFY(!r.missing);
+        byTag.insert(r.tags.first(), QDir(tmp.path()).relativeFilePath(r.absPath));
+    }
+    QCOMPARE(byTag.value("ta"), QStringLiteral("docs/sub/a.txt"));
+    QCOMPARE(byTag.value("tb"), QStringLiteral("docs/b-renamed.txt"));
+    QCOMPARE(byTag.value("tc"), QStringLiteral("docs/c-new.txt"));
+
+    // Nothing missing any more: the next run does nothing.
+    QCOMPARE(db.checkFiles(&err, &changed), 0);
+    QCOMPARE(changed, 0);
+    QCOMPARE(db.autoRelink(&err), 0);
+
+    // Moved AND renamed outside its old folder: only the NTFS file id can find it
+    // (the folder search only looks below the old folder "docs").
+    const QString e = makeFile(tmp.path(), "docs/e.txt", "echo");
+    QVERIFY(db.addTags({e}, {"te"}, &err));
+    QVERIFY(QDir().mkpath(tmp.path() + "/elsewhere"));
+    QVERIFY(QFile::rename(e, tmp.path() + "/elsewhere/e-moved.txt"));
+    QCOMPARE(db.checkFiles(&err), 1);
+#ifdef Q_OS_WIN
+    if (platform::fileKey(tmp.path() + "/elsewhere/e-moved.txt").isEmpty())
+        QSKIP("temp folder is not on NTFS");
+    QCOMPARE(db.autoRelink(&err), 1);
+    QueryParams pe;
+    pe.tags = {"te"};
+    QCOMPARE(db.query(pe, &err).first().name, QStringLiteral("e-moved.txt"));
+#else
+    QCOMPARE(db.autoRelink(&err), 0);  // no file ids here: stays missing
+    QVERIFY(QFile::rename(tmp.path() + "/elsewhere/e-moved.txt", e));
+    QCOMPARE(db.checkFiles(&err), 0);
+#endif
+
+    // Two look-alike candidates for one renamed file: ambiguous, so not guessed.
+    const QString d = makeFile(tmp.path(), "two/d.txt", "same");
+    QVERIFY(db.addTags({d}, {"td"}, &err));
+    const QString d1 = tmp.path() + "/two/d1.txt", d2 = tmp.path() + "/two/d2.txt";
+    QVERIFY(QFile::copy(d, d1));
+    QVERIFY(QFile::copy(d, d2));
+    QVERIFY(QFile::remove(d));
+    QCOMPARE(db.checkFiles(&err), 1);
+    QCOMPARE(db.autoRelink(&err), 0);
 }
 
 QTEST_GUILESS_MAIN(TestLibraryDb)

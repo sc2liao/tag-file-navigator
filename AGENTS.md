@@ -61,7 +61,7 @@ src/core/DriveWatcher.*    WM_DEVICECHANGE (debounced) + 5 s poll.
 src/core/platform.*        Win32: volume serial, NTFS file id, show in Explorer. Neutral stubs elsewhere.
 src/core/fileops.*         Explorer-style move/copy/rename/recycle/delete (IFileOperation) + "Open with" dialog.
                            Returns (old,new) paths; LibraryManager::pathsMoved/pathsDeleted make tags follow.
-src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel, PreviewPane, TagPickDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder).
+src/ui/*                   MainWindow (tabs: Browse folder / Tagged files), FileTableModel, FolderModel, PreviewPane, TagPickDialog, TagManagerDialog, LibraryDialog (shows each db location, Show in Explorer, backup folder).
 tests/test_librarydb.cpp   Database-layer tests.
 build_local.ps1            One-step local MinGW build.
 ```
@@ -106,12 +106,22 @@ build_local.ps1            One-step local MinGW build.
 - Image preview and `GetVolumeInformation` run on the UI thread.
 - Browse-tab file operations run the shell's IFileOperation on the UI thread (the shell shows its own
   progress window; the main window does not repaint during a long cross-drive move).
-- Changes made outside the app (Explorer, or Explorer's Ctrl+Z undo) do not update tags; use
-  *Check files* / *Re-link missing files*.
+- Files moved/renamed outside the app are found again automatically (`LibraryWorker::autoMaintain` =
+  `checkFiles` + `LibraryDb::autoRelink`): NTFS file id via `platform::pathForFileKey` (OpenFileById,
+  anywhere on the same volume), then a capped search of the nearest existing old folder (name+size+time,
+  or an unambiguous same-folder rename). Runs 3 s after a library connects, when the window is activated
+  (at most every 2 min, `LibraryManager::maintainSoon`), every 10 min, and on F5. The folder search is
+  only repeated when the missing set changed or after 30 min. Moves to another drive without an id
+  match still need *Re-link missing files*.
+- Search: ticked tags = must have (AND/OR), excluded tags (right-click, `QueryParams::excludeTags`) =
+  must NOT have. Saved searches live in the per-computer settings (`savedSearches` array).
+- Tag manager (`TagManagerDialog`; Tags menu or tag-list right-click): rename / merge
+  (`LibraryDb::renameTag`) and delete (`LibraryDb::deleteTag`) in every online library; offline
+  libraries are reported, not queued. Undo via `UndoStep::TagsReplaced` / `TagRespelled` / `TagsRemoved`.
 - Folders are never tagged. "Add tags" on a folder tags every file below it (scan on a helper thread,
   `MainWindow::collectFiles`, progress window with Cancel; hidden files and `.tagnav` skipped); remove
   actions on a folder apply to the tagged files below it. Library jobs are counted (`Library::isBusy`)
-  and the status bar shows "Saving tags..." while they run longer than 0.5 s.
+  and the status bar shows "Updating tags..." while they run longer than 0.5 s.
 - Undo (Ctrl+Z, `MainWindow::undo`) covers file operations and tag edits made in this app, newest first,
   up to 30 steps, for this session only. No redo. Permanent delete cannot be undone.
 - If filename search becomes slow at scale, add SQLite FTS5 (needs a schema version bump).
