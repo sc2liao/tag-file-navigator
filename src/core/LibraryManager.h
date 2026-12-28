@@ -5,7 +5,10 @@
 
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QTimer>
+
+#include <functional>
 
 namespace tagnav {
 
@@ -19,6 +22,7 @@ class LibraryManager : public QObject {
     Q_OBJECT
 public:
     explicit LibraryManager(QObject* parent = nullptr);
+    ~LibraryManager() override;  // writes the backups that are still due
 
     // Reads the library list from the per-computer settings (creating the default
     // "Local disk" library on first run) and starts connecting.
@@ -45,9 +49,10 @@ public:
     void tick();
     void driveEvent();
 
-    // View
+    // View. The search runs in memory over the files already read, so a new
+    // search is answered at once (resultsChanged is emitted before returning).
     void setQuery(const QueryParams& params);
-    void reload();
+    void reload();  // reads every online library again
     QStringList knownTags() const;
     // Tags of all online libraries, merged by name (case-insensitive), with counts.
     QList<TagInfo> mergedTags() const;
@@ -97,8 +102,11 @@ public:
     void relinkAll(const QStringList& dirs);
 
     void saveSettings();
-    // Folder holding the automatic JSON backups of the local libraries.
+    // Folder holding the automatic JSON backups of the local libraries. A backup
+    // is written at most every 10 minutes after a change and on exit; the last
+    // version of each of the previous days is kept next to it.
     QString backupDir() const { return m_backupDir; }
+    void flushBackups();  // writes the backups that are due now
     // True while any library is still working on posted jobs.
     bool isBusy() const;
 
@@ -121,26 +129,36 @@ private:
     Library* createLibrary(const QString& id, const QString& name, const QString& path, bool enabled);
     void refreshStates(bool relocate);
     void tryRelocate(Library* lib);
-    void emitResults();
-    void emitTags();
-    void queryAll();
-    void emitAll();
+    void loadLibrary(Library* lib);  // all its files and tags, answered asynchronously
+    void reloadChanged();            // the libraries that reported a change
+    void schedulePublish();
+    void publish();                  // emits what changed since the last publish
+    QList<FileRecord> allRows() const;
+    void emitResults(const QList<FileRecord>& all);
     void writeBackups();
+    QString backupFileFor(const Library* lib) const;
     bool usable(const Library* lib) const;
     QStringList offlineNames() const;
+    // Hands each library its share of the paths. Returns false and sets err if a
+    // library that should get some of them is not available (the others still do).
+    bool forEachLibrary(const QStringList& absPaths,
+                        const std::function<void(Library*, const QStringList&)>& apply, QString* err);
     static QString safeFileName(const QString& s);
 
     QList<Library*> m_libs;
     Library* m_local = nullptr;
 
-    quint64 m_token = 0;
     QueryParams m_params;
-    QHash<QString, QList<FileRecord>> m_results;  // library id -> rows of current query
-    QHash<QString, QList<TagInfo>> m_tags;        // library id -> tags
-    quint64 m_allCounter = 0;
-    quint64 m_allToken = 0;
-    QHash<QString, QList<FileRecord>> m_allResults;  // library id -> all tagged files
+    QHash<QString, QList<FileRecord>> m_allResults;  // library id -> all its files
+    QHash<QString, QList<TagInfo>> m_tags;           // library id -> tags
+    QHash<QString, quint64> m_loadToken;             // library id -> latest load request
+    quint64 m_tokenCounter = 0;
+    QSet<QString> m_changed;    // libraries to read again when m_reloadTimer fires
+    QSet<QString> m_backupDue;  // local libraries changed since their last backup
+    bool m_rowsDirty = false;   // what publish() still has to emit
+    bool m_tagsDirty = false;
     QTimer m_reloadTimer;
+    QTimer m_publishTimer;
     QTimer m_backupTimer;
     QTimer m_maintainTimer;     // periodic automatic re-link
     qint64 m_lastMaintain = 0;  // msecs since epoch

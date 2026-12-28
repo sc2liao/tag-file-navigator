@@ -25,6 +25,16 @@ bool hasStableFileIds(const QString& driveRoot);
 // NTFS file ID ("<volume serial>:<index>"), or empty if unavailable.
 QString fileKey(const QString& path);
 
+// Size, last write time (seconds since 1970) and, with wantKey, the fileKey() of
+// a regular file. On Windows all three come from a single open of the file.
+// Returns false if the path is not an existing file.
+struct FileStat {
+    qint64 size = 0;
+    qint64 mtime = 0;
+    QString key;
+};
+bool statFile(const QString& path, bool wantKey, FileStat* out);
+
 // Local fixed and removable drives: volume serial (as in fileKey) -> "E:/".
 QHash<QString, QString> localVolumes();
 

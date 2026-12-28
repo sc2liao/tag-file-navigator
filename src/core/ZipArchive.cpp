@@ -175,8 +175,8 @@ ZipResult writeZip(const QString& zipPath, const QStringList& files, std::atomic
         }
         if (readFailed || size > kMax32) {
             // Drop this entry again, the rest of the archive is unaffected.
-            out.seek(e.offset);
-            out.resize(e.offset);
+            if (!out.seek(e.offset) || !out.resize(e.offset))
+                return abortWith(QStringLiteral("Cannot write %1: %2").arg(zipPath, out.errorString()));
             res.skipped << QStringLiteral("%1: could not be read completely").arg(file);
             continue;
         }
@@ -187,10 +187,12 @@ ZipResult writeZip(const QString& zipPath, const QStringList& files, std::atomic
         put32(fields, e.crc);
         put32(fields, e.size);
         put32(fields, e.size);
+        // Each step is checked: QFile forgets an earlier error after a later
+        // successful call, so the final error() check below would miss it.
         const qint64 end = out.pos();
-        out.seek(e.offset + 14);  // position of the crc field in the local header
-        out.write(fields);
-        out.seek(end);
+        if (!out.seek(e.offset + 14) ||  // position of the crc field in the local header
+            out.write(fields) != fields.size() || !out.seek(end))
+            return abortWith(QStringLiteral("Cannot write %1: %2").arg(zipPath, out.errorString()));
         entries.append(e);
         ++res.added;
     }

@@ -57,7 +57,7 @@ int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("TagNavigator"));
     QApplication::setApplicationName(QStringLiteral("TagNavigator"));
-    QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QApplication::setApplicationVersion(QStringLiteral(TAGNAV_VERSION));
 
     const QStringList startPaths = pathArguments();
     if (sendToRunningInstance(startPaths))

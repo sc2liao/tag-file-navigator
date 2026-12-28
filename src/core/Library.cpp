@@ -9,6 +9,34 @@
 
 namespace tagnav {
 
+namespace {
+
+// Before a backup "<name>.tags.json" is replaced, it is kept as
+// "<name>-yyyy-MM-dd.tags.json" (its own date), so the last version of each day
+// survives; only the newest `keep` of these copies stay. A mistake noticed later
+// can then still be looked up in the copy of a day before.
+void keepDailyCopy(const QString& file, int keep) {
+    const QString suffix = QStringLiteral(".tags.json");
+    const QFileInfo fi(file);
+    if (!fi.isFile() || !file.endsWith(suffix))
+        return;
+    const QString base = file.left(file.size() - suffix.size());
+    const QString dated = base + QLatin1Char('-') +
+                          fi.lastModified().toString(QStringLiteral("yyyy-MM-dd")) + suffix;
+    QFile::remove(dated);
+    QFile::copy(file, dated);
+    const QDir dir = fi.absoluteDir();
+    const QString prefix = QFileInfo(base).fileName() + QLatin1Char('-');
+    QStringList copies;  // "<prefix>yyyy-MM-dd.tags.json"
+    for (const QString& name : dir.entryList({prefix + QLatin1Char('*') + suffix}, QDir::Files, QDir::Name))
+        if (name.size() == prefix.size() + 10 + suffix.size())
+            copies << name;
+    while (copies.size() > keep)
+        QFile::remove(dir.filePath(copies.takeFirst()));  // oldest first (names sort by date)
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // LibraryWorker (runs on the library's thread)
 // ---------------------------------------------------------------------------
@@ -55,7 +83,7 @@ void LibraryWorker::fail(const QString& err) {
     }
 }
 
-void LibraryWorker::query(quint64 token, QueryParams params) {
+void LibraryWorker::query(quint64 token, QueryParams params, QString libraryName) {
     if (!guard())
         return;
     QString err;
@@ -64,8 +92,11 @@ void LibraryWorker::query(quint64 token, QueryParams params) {
         fail(err);
         return;
     }
-    for (FileRecord& r : rows)
+    // Filled in here, not on the UI thread: that would copy every row there.
+    for (FileRecord& r : rows) {
         r.libraryId = m_libId;
+        r.libraryName = libraryName;
+    }
     emit queryDone(token, rows);
 }
 
@@ -124,19 +155,6 @@ void LibraryWorker::relocate(QList<QPair<qint64, QString>> moves) {
         fail(err);
         return;
     }
-    emit changed();
-}
-
-void LibraryWorker::checkFiles() {
-    if (!guard())
-        return;
-    QString err;
-    const int missing = m_db.checkFiles(&err);
-    if (missing < 0) {
-        fail(err);
-        return;
-    }
-    emit info(QStringLiteral("%1 file(s) missing").arg(missing));
     emit changed();
 }
 
@@ -259,7 +277,7 @@ void LibraryWorker::autoMaintain(bool verbose) {
         emit changed();
 }
 
-void LibraryWorker::exportTo(QString file, QString displayName, bool silent) {
+void LibraryWorker::exportTo(QString file, QString displayName, bool silent, int keepDays) {
     if (!guard())
         return;
     QString err;
@@ -269,6 +287,8 @@ void LibraryWorker::exportTo(QString file, QString displayName, bool silent) {
         return;
     }
     QDir().mkpath(QFileInfo(file).absolutePath());
+    if (keepDays > 0)
+        keepDailyCopy(file, keepDays);
     QSaveFile out(file);
     if (!out.open(QIODevice::WriteOnly)) {
         emit info(QStringLiteral("Cannot write %1: %2").arg(file, out.errorString()));
@@ -305,11 +325,7 @@ Library::Library(const QString& id, const QString& name, const QString& dbPath, 
     });
     connect(m_worker, &LibraryWorker::changed, this, [this] { emit dataChanged(this); });
     connect(m_worker, &LibraryWorker::queryDone, this,
-            [this](quint64 token, QList<FileRecord> rows) {
-                for (FileRecord& r : rows)
-                    r.libraryName = m_name;
-                emit queryFinished(this, token, rows);
-            });
+            [this](quint64 token, QList<FileRecord> rows) { emit queryFinished(this, token, rows); });
     connect(m_worker, &LibraryWorker::tagsDone, this,
             [this](QList<TagInfo> tags) { emit tagsLoaded(this, tags); });
     m_thread.start();
@@ -325,7 +341,9 @@ Library::~Library() {
                 QThread::currentThread()->quit();
             },
             Qt::QueuedConnection);
-        if (!m_thread.wait(3000)) {  // hung drive: do not freeze the application on exit
+        // A local library may still write its backup (posted just before); a USB
+        // drive may hang: do not freeze the application on exit for long.
+        if (!m_thread.wait(isLocal() ? 20000 : 3000)) {
             m_thread.terminate();
             m_thread.wait();
         }
@@ -430,7 +448,7 @@ void Library::onIoFailed(QString text) {
 }
 
 void Library::query(quint64 token, const QueryParams& params) {
-    post([w = m_worker, token, params] { w->query(token, params); });
+    post([w = m_worker, token, params, name = m_name] { w->query(token, params, name); });
 }
 
 void Library::loadTags() {
@@ -451,10 +469,6 @@ void Library::removeFiles(const QList<qint64>& ids) {
 
 void Library::relocate(const QList<QPair<qint64, QString>>& moves) {
     post([w = m_worker, moves] { w->relocate(moves); });
-}
-
-void Library::checkFiles() {
-    post([w = m_worker] { w->checkFiles(); });
 }
 
 void Library::relinkMissing(const QStringList& dirs) {
@@ -485,8 +499,8 @@ void Library::autoMaintain(bool verbose) {
     post([w = m_worker, verbose] { w->autoMaintain(verbose); });
 }
 
-void Library::exportJson(const QString& file, bool silent) {
-    post([w = m_worker, file, name = m_name, silent] { w->exportTo(file, name, silent); });
+void Library::exportJson(const QString& file, bool silent, int keepDays) {
+    post([w = m_worker, file, name = m_name, silent, keepDays] { w->exportTo(file, name, silent, keepDays); });
 }
 
 
