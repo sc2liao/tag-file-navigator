@@ -14,7 +14,6 @@ class QLineEdit;
 class QListWidget;
 class QListWidgetItem;
 class QMenu;
-class QSortFilterProxyModel;
 class QTableView;
 class QTabWidget;
 class QTimer;
@@ -47,6 +46,7 @@ private slots:
     void onMessage(const QString& text);
     void onAllFiles(const QList<tagnav::FileRecord>& rows);
     void navigateTo(const QString& path);
+    void onFolderReady(const QString& dir, bool ok, bool reread);
     void goUp();
     void chooseFolder();
     void browseOpenItem(const QModelIndex& index);
@@ -88,6 +88,8 @@ private:
     QWidget* buildBrowseTab();
     void createBrowseActions();
     QStringList selectedBrowsePaths() const;  // files and folders
+    // Selects these rows of the Browse listing (paths not listed are ignored).
+    void selectBrowsePaths(const QStringList& paths);
     int taggedCountUnder(const QStringList& paths) const;
     // Runs a shell file operation, then makes the tags follow and refreshes the listing.
     void runFileOp(platform::FileOp op, const QStringList& sources, const QString& target = {});
@@ -119,6 +121,7 @@ private:
     // Tag list: tick = must have, "excluded" = must NOT have (right-click).
     QStringList excludedTags() const;
     void setTagExcluded(QListWidgetItem* item, bool excluded);
+    QListWidgetItem* tagItem(const QString& name) const;  // by name, nullptr if gone
     void updateTagItem(QListWidgetItem* item);
     void showTagListMenu(const QPoint& pos);
     void showFilesWithTag(const QString& tag);
@@ -174,8 +177,7 @@ private:
     void updateStatus();
 
     LibraryManager* m_manager;
-    FileTableModel* m_model;
-    QSortFilterProxyModel* m_proxy;
+    FileTableModel* m_model;  // sorts itself: no proxy in between
     QTableView* m_view;
     QListWidget* m_tagList;
     QListWidget* m_savedList = nullptr;
@@ -195,6 +197,9 @@ private:
     QComboBox* m_browseFilter = nullptr;  // All / Untagged only / Tagged only
     QTableView* m_folderView = nullptr;
     QLineEdit* m_pathEdit = nullptr;
+    QStringList m_selectAfterListing;  // Browse rows to select once the folder is read
+    QTimer* m_listingTimer = nullptr;  // "Reading folder..." if it takes a while
+    QString m_listingText;
     QAction* m_actOpen = nullptr;
     QAction* m_actOpenWith = nullptr;
     QAction* m_actCut = nullptr;

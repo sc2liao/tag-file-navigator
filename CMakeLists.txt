@@ -89,4 +89,11 @@ if(Qt6Test_FOUND)
     add_executable(test_librarydb tests/test_librarydb.cpp)
     target_link_libraries(test_librarydb PRIVATE tagnav_core Qt6::Test)
     add_test(NAME librarydb COMMAND test_librarydb)
+
+    # The window's table models (sorting, folder listing) on Qt's "offscreen" platform.
+    add_executable(test_models tests/test_models.cpp
+        src/ui/FileTableModel.cpp src/ui/FolderModel.cpp src/ui/TagChips.cpp)
+    target_link_libraries(test_models PRIVATE tagnav_core Qt6::Widgets Qt6::Test)
+    add_test(NAME models COMMAND test_models)
+    set_tests_properties(models PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 endif()

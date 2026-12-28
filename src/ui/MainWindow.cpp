@@ -10,6 +10,8 @@
 #include "core/Library.h"
 #include "core/LibraryManager.h"
 #include "core/ZipArchive.h"
+#include "core/appsettings.h"
+#include "core/pathutil.h"
 #include "core/platform.h"
 
 #include <QAction>
@@ -41,9 +43,9 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollBar>
 #include <QSet>
 #include <QSettings>
-#include <QSortFilterProxyModel>
 #include <QStatusBar>
 #include <QStyledItemDelegate>
 #include <QTableView>
@@ -70,19 +72,6 @@ void applySelectionStyle(QTableView* view) {
         "QTableView::item:selected { background: #0a64d6; color: #ffffff; }"
         "QTableView::item:selected:!active { background: #2f78dc; color: #ffffff; }"
         "QTableView::item:hover:!selected { background: rgba(10, 100, 214, 40); }"));
-}
-
-// The per-computer settings file.
-QSettings appSettings() {
-    return QSettings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
-                     QStringLiteral("TagNavigator"));
-}
-
-bool pathIsUnder(const QString& path, const QString& dir) {
-    if (!path.startsWith(dir, Qt::CaseInsensitive))
-        return false;
-    return path.size() == dir.size() || dir.endsWith(QLatin1Char('/')) ||
-           path.at(dir.size()) == QLatin1Char('/');
 }
 
 // Tag name -> colour, for the chips and swatches (lower-case keys).
@@ -147,12 +136,9 @@ void MainWindow::buildUi() {
     connect(m_nameTimer, &QTimer::timeout, this, &MainWindow::triggerQuery);
 
     m_model = new FileTableModel(this);
-    m_proxy = new QSortFilterProxyModel(this);
-    m_proxy->setSourceModel(m_model);
-    m_proxy->setSortRole(Qt::UserRole);
 
     m_view = new QTableView(central);
-    m_view->setModel(m_proxy);
+    m_view->setModel(m_model);
     m_view->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_view->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -299,10 +285,10 @@ void MainWindow::buildUi() {
     connect(m_manager, &LibraryManager::busyChanged, this, &MainWindow::onBusyChanged);
 
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onSelectionChanged);
-    const QSettings s(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
-                      QStringLiteral("TagNavigator"));
-    QString start = s.value(QStringLiteral("browse/lastDir")).toString();
-    if (start.isEmpty() || !QFileInfo(start).isDir())
+    // Checked on the listing thread (a network folder can be slow to answer);
+    // onFolderReady falls back to the home folder if it is gone.
+    QString start = appSettings().value(QStringLiteral("browse/lastDir")).toString();
+    if (start.isEmpty())
         start = QDir::homePath();
     navigateTo(start);
 }
@@ -396,24 +382,47 @@ void MainWindow::buildMenus() {
 // ---------------------------------------------------------------------------
 
 void MainWindow::onResults(const QList<FileRecord>& rows) {
-    // Keep the current selection by (library, id) across the refresh.
+    // Keep the selection, the current row and the scroll position across the
+    // refresh; rows are recognised by (library, id).
+    const auto keyOf = [](const FileRecord& r) {
+        return r.libraryId + QLatin1Char('#') + QString::number(r.id);
+    };
     QSet<QString> selected;
     for (const FileRecord& r : selectedTaggedRecords())
-        selected.insert(r.libraryId + QLatin1Char('#') + QString::number(r.id));
+        selected.insert(keyOf(r));
+    const QModelIndex cur = m_view->currentIndex();
+    const QString current = cur.isValid() ? keyOf(m_model->at(cur.row())) : QString();
+    const int currentColumn = cur.isValid() ? cur.column() : 0;
+    const int scroll = m_view->verticalScrollBar()->value();
 
     m_model->setRows(rows);
 
-    if (!selected.isEmpty()) {
+    if (!selected.isEmpty() || !current.isEmpty()) {
         QItemSelection sel;
-        for (int i = 0; i < m_model->rowCount(); ++i) {
-            const FileRecord& r = m_model->at(i);
-            if (selected.contains(r.libraryId + QLatin1Char('#') + QString::number(r.id))) {
-                const QModelIndex p = m_proxy->mapFromSource(m_model->index(i, 0));
-                sel.select(p, p);
+        int runStart = -1;  // rows next to each other become one range
+        int currentRow = -1;
+        const int n = m_model->rowCount();
+        for (int i = 0; i <= n; ++i) {
+            bool on = false;
+            if (i < n) {
+                const QString key = keyOf(m_model->at(i));
+                on = selected.contains(key);
+                if (currentRow < 0 && key == current)
+                    currentRow = i;
+            }
+            if (on && runStart < 0) {
+                runStart = i;
+            } else if (!on && runStart >= 0) {
+                sel.select(m_model->index(runStart, 0), m_model->index(i - 1, 0));
+                runStart = -1;
             }
         }
-        m_view->selectionModel()->select(sel, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        QItemSelectionModel* sm = m_view->selectionModel();
+        if (currentRow >= 0)
+            sm->setCurrentIndex(m_model->index(currentRow, currentColumn), QItemSelectionModel::NoUpdate);
+        sm->select(sel, QItemSelectionModel::Select | QItemSelectionModel::Rows);
     }
+    m_view->verticalScrollBar()->setValue(scroll);
     onSelectionChanged();
     updateStatus();
 }
@@ -423,11 +432,16 @@ void MainWindow::onTags(const QList<TagInfo>& tags) {
     const QStringList excluded = excludedTags();
     int stillActive = 0;
     {
+        // Items are reused in place (not cleared and rebuilt), so the list keeps
+        // its scroll position when a tag is added or a count changes.
         const QSignalBlocker blocker(m_tagList);
-        m_tagList->clear();
-        for (const TagInfo& t : tags) {
-            auto* item = new QListWidgetItem(m_tagList);
-            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        for (int i = 0; i < tags.size(); ++i) {
+            const TagInfo& t = tags.at(i);
+            QListWidgetItem* item = m_tagList->item(i);
+            if (!item) {
+                item = new QListWidgetItem(m_tagList);
+                item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+            }
             const bool on = checked.contains(t.name, Qt::CaseInsensitive);
             const bool off = !on && excluded.contains(t.name, Qt::CaseInsensitive);
             item->setCheckState(on ? Qt::Checked : Qt::Unchecked);
@@ -439,6 +453,8 @@ void MainWindow::onTags(const QList<TagInfo>& tags) {
             if (on || off)
                 ++stillActive;
         }
+        while (m_tagList->count() > tags.size())
+            delete m_tagList->takeItem(m_tagList->count() - 1);
     }
     m_tagCount = static_cast<int>(tags.size());
     applyTagColors(tags);
@@ -483,6 +499,15 @@ void MainWindow::setTagExcluded(QListWidgetItem* item, bool excluded) {
     updateTagItem(item);
 }
 
+QListWidgetItem* MainWindow::tagItem(const QString& name) const {
+    for (int i = 0; i < m_tagList->count(); ++i) {
+        QListWidgetItem* it = m_tagList->item(i);
+        if (it->data(Qt::UserRole).toString().compare(name, Qt::CaseInsensitive) == 0)
+            return it;
+    }
+    return nullptr;
+}
+
 QStringList MainWindow::excludedTags() const {
     QStringList out;
     for (int i = 0; i < m_tagList->count(); ++i) {
@@ -494,32 +519,41 @@ QStringList MainWindow::excludedTags() const {
 }
 
 void MainWindow::showTagListMenu(const QPoint& pos) {
-    QListWidgetItem* item = m_tagList->itemAt(pos);
+    const QListWidgetItem* item = m_tagList->itemAt(pos);
     QMenu menu(this);
     if (item) {
+        // The list can be rebuilt while the menu is open (tags changed in the
+        // background), so the actions find their item again by name.
         const QString name = item->data(Qt::UserRole).toString();
+        const int count = item->data(Qt::UserRole + 1).toInt();
         const bool on = item->checkState() == Qt::Checked;
         const bool off = item->data(Qt::UserRole + 2).toBool();
         menu.addAction(tr("Show only files with \"%1\"").arg(name), this,
                        [this, name] { showFilesWithTag(name); });
         menu.addSeparator();
-        QAction* must = menu.addAction(tr("Must have this tag (tick)"), this, [this, item] {
-            setTagExcluded(item, false);
-            item->setCheckState(Qt::Checked);  // triggers the query
+        QAction* must = menu.addAction(tr("Must have this tag (tick)"), this, [this, name] {
+            if (QListWidgetItem* it = tagItem(name)) {
+                setTagExcluded(it, false);
+                it->setCheckState(Qt::Checked);  // triggers the query
+            }
         });
         must->setCheckable(true);
         must->setChecked(on);
-        QAction* mustNot = menu.addAction(tr("Must NOT have this tag (exclude)"), this, [this, item] {
-            setTagExcluded(item, true);
-            triggerQuery();
+        QAction* mustNot = menu.addAction(tr("Must NOT have this tag (exclude)"), this, [this, name] {
+            if (QListWidgetItem* it = tagItem(name)) {
+                setTagExcluded(it, true);
+                triggerQuery();
+            }
         });
         mustNot->setCheckable(true);
         mustNot->setChecked(off);
-        QAction* neither = menu.addAction(tr("Neither (ignore this tag)"), this, [this, item] {
-            setTagExcluded(item, false);
-            const QSignalBlocker blocker(m_tagList);
-            item->setCheckState(Qt::Unchecked);
-            triggerQuery();
+        QAction* neither = menu.addAction(tr("Neither (ignore this tag)"), this, [this, name] {
+            if (QListWidgetItem* it = tagItem(name)) {
+                setTagExcluded(it, false);
+                const QSignalBlocker blocker(m_tagList);
+                it->setCheckState(Qt::Unchecked);
+                triggerQuery();
+            }
         });
         neither->setEnabled(on || off);
         menu.addSeparator();
@@ -535,8 +569,8 @@ void MainWindow::showTagListMenu(const QPoint& pos) {
             if (TagManagerDialog::askRename(this, name, existing, &to))
                 renameTags({name}, to);
         });
-        menu.addAction(tr("Delete tag…"), this, [this, name, item] {
-            if (TagManagerDialog::confirmDelete(this, {name}, item->data(Qt::UserRole + 1).toInt()))
+        menu.addAction(tr("Delete tag…"), this, [this, name, count] {
+            if (TagManagerDialog::confirmDelete(this, {name}, count))
                 deleteTags({name});
         });
         menu.addSeparator();
@@ -1002,7 +1036,7 @@ QList<FileRecord> MainWindow::selectedTaggedRecords() const {
     QList<FileRecord> out;
     const QModelIndexList rows = m_view->selectionModel()->selectedRows();
     for (const QModelIndex& idx : rows)
-        out << m_model->at(m_proxy->mapToSource(idx).row());
+        out << m_model->at(idx.row());
     return out;
 }
 
@@ -1379,16 +1413,33 @@ void MainWindow::openCurrent() {
 }
 
 void MainWindow::showCurrentInExplorer() {
-    const QList<FileRecord> sel = selectedRecords();
-    if (!sel.isEmpty())
-        platform::showInFileManager(sel.first().absPath);
+    QString path;
+    if (m_tabs->currentIndex() == 0) {  // Browse folder: folders too
+        const QModelIndex cur = m_folderView->currentIndex();
+        const QStringList sel = selectedBrowsePaths();
+        if (cur.isValid() && m_folderView->selectionModel()->isRowSelected(cur.row(), QModelIndex()))
+            path = m_folderModel->entryAt(m_folderProxy->mapToSource(cur).row()).absPath;
+        else if (!sel.isEmpty())
+            path = sel.first();
+    } else {
+        const QList<FileRecord> sel = selectedTaggedRecords();
+        if (!sel.isEmpty())
+            path = sel.first().absPath;
+    }
+    if (!path.isEmpty())
+        platform::showInFileManager(path);
 }
 
 void MainWindow::copyCurrentPath() {
-    // Every selected file, one path per line.
+    // Every selected item, one path per line (Browse folder: folders too).
     QStringList lines;
-    for (const FileRecord& r : selectedRecords())
-        lines << QDir::toNativeSeparators(r.absPath);
+    if (m_tabs->currentIndex() == 0) {
+        for (const QString& p : selectedBrowsePaths())
+            lines << QDir::toNativeSeparators(p);
+    } else {
+        for (const FileRecord& r : selectedTaggedRecords())
+            lines << QDir::toNativeSeparators(r.absPath);
+    }
     if (lines.isEmpty())
         return;
     QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
@@ -1524,7 +1575,7 @@ void MainWindow::showContextMenu(const QPoint& pos) {
         m_view->selectionModel()->select(clicked, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 
     const int selected = static_cast<int>(m_view->selectionModel()->selectedRows().size());
-    const int results = m_proxy->rowCount();
+    const int results = m_model->rowCount();
     QMenu menu(this);
     menu.addAction(tr("Open"), this, &MainWindow::openCurrent);
     menu.addAction(tr("Show in Explorer"), this, &MainWindow::showCurrentInExplorer);
@@ -1627,7 +1678,6 @@ QWidget* MainWindow::buildBrowseTab() {
     m_folderModel = new FolderModel(this);
     m_folderProxy = new FolderFilterProxy(this);
     m_folderProxy->setSourceModel(m_folderModel);
-    m_folderProxy->setSortRole(Qt::UserRole);
 
     m_folderView = new QTableView(page);
     m_folderView->setModel(m_folderProxy);
@@ -1691,10 +1741,12 @@ QWidget* MainWindow::buildBrowseTab() {
 
     connect(up, &QPushButton::clicked, this, &MainWindow::goUp);
     connect(browse, &QPushButton::clicked, this, &MainWindow::chooseFolder);
-    connect(refresh, &QPushButton::clicked, this, [this] {
-        m_folderModel->refresh();
-        onSelectionChanged();
-    });
+    connect(refresh, &QPushButton::clicked, m_folderModel, &FolderModel::refresh);
+    connect(m_folderModel, &FolderModel::folderReady, this, &MainWindow::onFolderReady);
+    m_listingTimer = new QTimer(this);
+    m_listingTimer->setSingleShot(true);
+    m_listingTimer->setInterval(300);
+    connect(m_listingTimer, &QTimer::timeout, this, [this] { statusBar()->showMessage(m_listingText); });
     connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] { navigateTo(m_pathEdit->text()); });
     connect(m_folderView, &QTableView::doubleClicked, this, &MainWindow::browseOpenItem);
     connect(m_folderView, &QTableView::customContextMenuRequested, this,
@@ -1708,22 +1760,48 @@ void MainWindow::navigateTo(const QString& path) {
     QString p = QDir::cleanPath(QDir::fromNativeSeparators(path.trimmed()));
     if (p.size() == 2 && p.at(1) == QLatin1Char(':'))
         p += QLatin1Char('/');  // "E:" alone means "current folder on E:"
-    if (p.isEmpty() || !m_folderModel->setFolder(p)) {
-        statusBar()->showMessage(tr("Folder not found: %1").arg(path), 5000);
+    if (p.isEmpty()) {
         m_pathEdit->setText(QDir::toNativeSeparators(m_folderModel->folder()));
         return;
     }
-    m_pathEdit->setText(QDir::toNativeSeparators(m_folderModel->folder()));
-    QSettings s(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
-                QStringLiteral("TagNavigator"));
-    s.setValue(QStringLiteral("browse/lastDir"), m_folderModel->folder());
+    // Read on the listing thread; the current listing stays until onFolderReady.
+    m_folderModel->setFolder(p);
+    m_listingText = tr("Reading %1…").arg(QDir::toNativeSeparators(p));
+    m_listingTimer->start();
+}
+
+void MainWindow::onFolderReady(const QString& dir, bool ok, bool reread) {
+    m_listingTimer->stop();
+    if (statusBar()->currentMessage() == m_listingText)
+        statusBar()->clearMessage();
+    const QStringList select = std::exchange(m_selectAfterListing, QStringList());
+    if (!ok) {
+        const QString home = QDir::cleanPath(QDir::homePath());
+        if (m_folderModel->folder().isEmpty() && dir.compare(home, Qt::CaseInsensitive) != 0) {
+            navigateTo(home);  // the folder of the last run is gone
+            return;
+        }
+        statusBar()->showMessage(tr("Folder not found: %1").arg(QDir::toNativeSeparators(dir)), 5000);
+        m_pathEdit->setText(QDir::toNativeSeparators(m_folderModel->folder()));
+        return;
+    }
+    if (!reread) {  // another folder (a refresh keeps the selection and scroll position)
+        m_pathEdit->setText(QDir::toNativeSeparators(dir));
+        appSettings().setValue(QStringLiteral("browse/lastDir"), dir);
+        m_folderView->scrollToTop();
+    }
+    if (!select.isEmpty())
+        selectBrowsePaths(select);
     onSelectionChanged();
 }
 
 void MainWindow::goUp() {
-    QDir d(m_folderModel->folder());
-    if (d.cdUp())
+    const QString from = m_folderModel->folder();
+    QDir d(from);
+    if (d.cdUp()) {
+        m_selectAfterListing = {from};  // like Explorer: the folder we came from
         navigateTo(d.absolutePath());
+    }
 }
 
 void MainWindow::chooseFolder() {
@@ -1835,6 +1913,30 @@ QStringList MainWindow::selectedBrowsePaths() const {
     return out;
 }
 
+void MainWindow::selectBrowsePaths(const QStringList& paths) {
+    QSet<QString> keys;
+    for (const QString& p : paths)
+        keys.insert(FolderModel::keyFor(p));
+    QItemSelection sel;
+    QModelIndex first;
+    for (int row = 0; row < m_folderModel->rowCount(); ++row) {
+        if (!keys.contains(m_folderModel->entryAt(row).key))
+            continue;
+        const QModelIndex idx = m_folderProxy->mapFromSource(m_folderModel->index(row, FolderModel::Name));
+        if (!idx.isValid())
+            continue;  // hidden by the Untagged / Tagged filter
+        sel.select(idx, idx);
+        if (!first.isValid() || idx.row() < first.row())
+            first = idx;
+    }
+    if (!first.isValid())
+        return;
+    QItemSelectionModel* sm = m_folderView->selectionModel();
+    sm->setCurrentIndex(first, QItemSelectionModel::NoUpdate);
+    sm->select(sel, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    m_folderView->scrollTo(first);
+}
+
 int MainWindow::taggedCountUnder(const QStringList& paths) const {
     int n = 0;
     const auto& tagged = m_folderModel->tagged();
@@ -1933,6 +2035,16 @@ void MainWindow::runFileOp(platform::FileOp op, const QStringList& sources, cons
         if (!text.isEmpty())
             statusBar()->showMessage(text, 5000);
     }
+    // Select what arrived in the folder shown (pasted, copied or renamed items),
+    // once the listing has been read again.
+    const QString shown = m_folderModel->folder();
+    QStringList arrived;
+    for (const auto& pr : std::as_const(res.done)) {
+        const QString to = QDir::cleanPath(pr.second);
+        if (parentPath(to).compare(shown, Qt::CaseInsensitive) == 0)
+            arrived << to;
+    }
+    m_selectAfterListing = arrived;
     m_folderModel->refresh();
     onSelectionChanged();
 }
@@ -2120,14 +2232,15 @@ void MainWindow::browseDelete(bool permanent) {
     if (paths.isEmpty())
         return;
     if (!permanent) {
-        // Windows does not ask before using the Recycle Bin, but tags cannot be
-        // restored from there, so warn when tagged files are involved.
+        // Windows does not ask before using the Recycle Bin, but only Undo here
+        // brings the tags back, so warn when tagged files are involved.
         const int tagged = taggedCountUnder(paths);
         if (tagged > 0 &&
             QMessageBox::question(this, tr("Delete"),
-                                  tr("%n tagged file(s) will be moved to the Recycle Bin.\n"
-                                     "Their tags will be removed (restoring a file does not bring "
-                                     "its tags back).\n\nContinue?",
+                                  tr("%n tagged file(s) will be moved to the Recycle Bin and their "
+                                     "tags removed.\n\nEdit > Undo (Ctrl+Z) brings the files back "
+                                     "with their tags. Restoring them from the Recycle Bin in "
+                                     "Explorer does not bring the tags back.\n\nContinue?",
                                      nullptr, tagged)) != QMessageBox::Yes)
             return;
     }
@@ -2150,7 +2263,7 @@ void MainWindow::onAllFiles(const QList<FileRecord>& rows) {
     QHash<QString, FileRecord> map;
     map.reserve(rows.size());
     for (const FileRecord& r : rows)
-        map.insert(FolderModel::keyFor(r.absPath), r);
+        map.insert(lowerCase(r.absPath), r);  // = FolderModel::keyFor: library paths are clean
     m_folderModel->setTagged(std::move(map));
     m_folderProxy->refilter();  // the untagged / tagged filter depends on this set
     onSelectionChanged();       // refresh the preview's tag list
