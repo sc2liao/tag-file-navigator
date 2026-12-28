@@ -1,4 +1,8 @@
 #include "core/LibraryDb.h"
+#include "core/NaturalSort.h"
+#include "core/ZipArchive.h"
+#include "core/fileops.h"
+#include "core/pathutil.h"
 #include "core/platform.h"
 
 #include <QDir>
@@ -50,6 +54,18 @@ private slots:
     void renameAndMergeTags();
     void deleteTagEverywhere();
     void autoRelinkFindsMovedFiles();
+    void tagColors();
+    void migratesVersion1Library();
+    void ratingsAndNotes();
+    void zipWriterStoresFiles();
+    void shortcutPointsToTarget();
+    void createRefusesForeignFile();
+    void orphansAndNoteZero();
+    void checkFilesFolderByFolder();
+    void filterIgnoresCaseOfAnyLetter();
+    void naturalOrder();
+    void pathHelpers();
+    void statFileMatchesQFileInfo();
 };
 
 void TestLibraryDb::tagAndQuery() {
@@ -450,6 +466,480 @@ void TestLibraryDb::autoRelinkFindsMovedFiles() {
     QVERIFY(QFile::remove(d));
     QCOMPARE(db.checkFiles(&err), 1);
     QCOMPARE(db.autoRelink(&err), 0);
+}
+
+void TestLibraryDb::tagColors() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "2");
+    LibraryDb db("t_colors");
+    QString err;
+    QVERIFY(db.open(tmp.path() + "/lib.db", true, &err));
+    QVERIFY(db.addTags({a}, {"Invoice"}, &err));
+    QVERIFY(db.addTags({b}, {"invoices", "bill"}, &err));
+
+    auto colorOf = [&](const QString& name) {
+        for (const TagInfo& t : db.allTags(&err))
+            if (t.name.compare(name, Qt::CaseInsensitive) == 0)
+                return t.color;
+        return QStringLiteral("<none>");
+    };
+
+    QCOMPARE(colorOf("Invoice"), QString());
+    QCOMPARE(db.setTagColor("invoice", "#E53935", &err), 1);  // names are case-insensitive
+    QCOMPARE(colorOf("Invoice"), QString("#E53935"));
+    QCOMPARE(db.setTagColor("missing", "#000000", &err), 0);  // not in this library
+    QCOMPARE(db.setTagColor("bill", "red", &err), -1);        // must be #RRGGBB
+    QVERIFY(!err.isEmpty());
+
+    // Renaming keeps the colour.
+    QCOMPARE(db.renameTag("Invoice", "Receipt", &err), 1);
+    QCOMPARE(colorOf("Receipt"), QString("#E53935"));
+
+    // Merging: the surviving tag keeps its colour; with none, it takes the old one's.
+    QCOMPARE(db.setTagColor("bill", "#1E88E5", &err), 1);
+    QCOMPARE(db.renameTag("bill", "Receipt", &err), 1);
+    QCOMPARE(colorOf("Receipt"), QString("#E53935"));
+    QCOMPARE(db.renameTag("invoices", "Paid", &err), 1);
+    QCOMPARE(colorOf("Paid"), QString());
+    QCOMPARE(db.setTagColor("paid", "", &err), 1);  // "" clears the colour
+    QCOMPARE(colorOf("Paid"), QString());
+}
+
+void TestLibraryDb::migratesVersion1Library() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString dbPath = tmp.path() + "/old.db";
+    {
+        // A library exactly as version 1 of the program wrote it (no tags.color).
+        QSqlDatabase d = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), "t_v1_make");
+        d.setDatabaseName(dbPath);
+        QVERIFY(d.open());
+        QSqlQuery q(d);
+        const QStringList ddl = {
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)",
+            "CREATE TABLE files(id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT NOT NULL UNIQUE "
+            "COLLATE NOCASE, name TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, mtime INTEGER NOT "
+            "NULL DEFAULT 0, file_key TEXT, missing INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE tags(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE "
+            "COLLATE NOCASE)",
+            "CREATE TABLE file_tags(file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE, "
+            "tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY(file_id, "
+            "tag_id)) WITHOUT ROWID",
+            "INSERT INTO meta VALUES('app','tagnav')",
+            "INSERT INTO meta VALUES('schema_version','1')",
+            "INSERT INTO files(rel_path, name) VALUES('a.txt','a.txt')",
+            "INSERT INTO tags(name) VALUES('old')",
+            "INSERT INTO file_tags VALUES(1,1)",
+        };
+        for (const QString& sql : ddl)
+            QVERIFY2(q.exec(sql), qPrintable(q.lastError().text()));
+    }
+    QSqlDatabase::removeDatabase(QStringLiteral("t_v1_make"));
+
+    LibraryDb db("t_v1_open");
+    QString err;
+    QVERIFY2(db.open(dbPath, false, &err), qPrintable(err));
+    const QList<TagInfo> tags = db.allTags(&err);
+    QCOMPARE(int(tags.size()), 1);
+    QCOMPARE(tags.first().name, QString("old"));
+    QVERIFY(tags.first().color.isEmpty());
+    QCOMPARE(db.setTagColor("old", "#43A047", &err), 1);
+    QCOMPARE(db.allTags(&err).first().color, QString("#43A047"));
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"a.txt"}));
+    // Version 3 columns were added too.
+    QCOMPARE(db.setRating({a}, 4, &err), 1);
+    QueryParams rated;
+    rated.minRating = 4;
+    QCOMPARE(int(db.query(rated, &err).size()), 1);
+    QVERIFY2(err.isEmpty(), qPrintable(err));
+    db.close();
+}
+
+void TestLibraryDb::ratingsAndNotes() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "22");
+    const QString c = makeFile(tmp.path(), "c.txt", "333");
+    LibraryDb db("t_meta");
+    QString err;
+    QVERIFY2(db.open(tmp.path() + "/lib.db", true, &err), qPrintable(err));
+
+    // A rating or note alone keeps an untagged file in the library.
+    QCOMPARE(db.setRating({a, b}, 5, &err), 2);
+    QCOMPARE(db.setNote({c}, "  invoice for March  ", &err), 1);
+    QVERIFY(err.isEmpty());
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"a.txt", "b.txt", "c.txt"}));
+    QCOMPARE(db.setRating({a}, 5, &err), 0);   // unchanged
+    QCOMPARE(db.setRating({a}, 6, &err), -1);  // out of range
+    err.clear();
+
+    QueryParams p;
+    p.minRating = 4;
+    QCOMPARE(names(db.query(p, &err)), QStringList({"a.txt", "b.txt"}));
+    p = QueryParams();
+    p.nameFilter = "MARCH";  // the search box also looks in notes
+    const QList<FileRecord> found = db.query(p, &err);
+    QCOMPARE(names(found), QStringList({"c.txt"}));
+    QCOMPARE(found.first().note, QString("invoice for March"));
+    QCOMPARE(found.first().rating, 0);
+
+    // Clearing the last thing that kept a file drops the row; tags still keep it.
+    QVERIFY(db.addTags({b}, {"keep"}, &err));
+    QCOMPARE(db.setRating({a, b}, 0, &err), 2);
+    QCOMPARE(db.setNote({c}, "", &err), 1);
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"b.txt"}));
+    // Removing the tag of a rated file keeps it.
+    QCOMPARE(db.setRating({b}, 2, &err), 1);
+    const qint64 idB = db.query(QueryParams(), &err).first().id;
+    QVERIFY(db.removeTags({idB}, {"keep"}, &err));
+    const QList<FileRecord> left = db.query(QueryParams(), &err);
+    QCOMPARE(names(left), QStringList({"b.txt"}));
+    QVERIFY(left.first().tags.isEmpty());
+    QVERIFY(db.allTags(&err).isEmpty());
+
+    // Outside the library and not existing files are ignored.
+    QCOMPARE(db.setRating({tmp.path() + "/nope.txt"}, 3, &err), 0);
+    QVERIFY(err.isEmpty());
+
+    const QJsonObject json = db.exportJson("x", &err);
+    const QJsonObject f = json.value("files").toArray().first().toObject();
+    QCOMPARE(f.value("rating").toInt(), 2);
+    db.close();
+}
+
+void TestLibraryDb::zipWriterStoresFiles() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "src/a.txt", "hello zip");
+    const QString b = makeFile(tmp.path(), "src/sub/a.txt", "second, same name");
+    const QString c = makeFile(tmp.path(), "src/empty.bin", "");
+    const QString zip = tmp.path() + "/out.zip";
+
+    const ZipResult r = writeZip(zip, {a, b, c, tmp.path() + "/src/missing.txt"});
+    QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
+    QCOMPARE(r.added, 3);
+    QCOMPARE(r.skipped.size(), 1);
+    QVERIFY(!QFile::exists(zip + ".part"));
+
+    // Read the archive back with the ZIP structure: end record, central directory, local headers.
+    QFile f(zip);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const QByteArray data = f.readAll();
+    auto u16 = [&](int at) {
+        return quint16(quint8(data[at])) | (quint16(quint8(data[at + 1])) << 8);
+    };
+    auto u32 = [&](int at) { return quint32(u16(at)) | (quint32(u16(at + 2)) << 16); };
+    auto crcOf = [](const QByteArray& bytes) {
+        quint32 crc = 0xFFFFFFFFu;
+        for (char ch : bytes) {
+            crc ^= quint8(ch);
+            for (int k = 0; k < 8; ++k)
+                crc = (crc & 1) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+        }
+        return ~crc;
+    };
+
+    QVERIFY(data.size() > 22);
+    const int end = data.size() - 22;
+    QCOMPARE(u32(end), 0x06054b50u);
+    const int count = u16(end + 10);
+    QCOMPARE(count, 3);
+    int p = int(u32(end + 16));  // central directory offset
+
+    const QStringList wantNames = {"a.txt", "a (2).txt", "empty.bin"};
+    const QList<QByteArray> wantData = {"hello zip", "second, same name", ""};
+    for (int i = 0; i < count; ++i) {
+        QCOMPARE(u32(p), 0x02014b50u);
+        const quint32 crc = u32(p + 16);
+        const int size = int(u32(p + 24));
+        const int nameLen = u16(p + 28);
+        const int localAt = int(u32(p + 42));
+        QCOMPARE(QString::fromUtf8(data.mid(p + 46, nameLen)), wantNames.at(i));
+
+        QCOMPARE(u32(localAt), 0x04034b50u);
+        QCOMPARE(u32(localAt + 14), crc);
+        const int dataAt = localAt + 30 + u16(localAt + 26) + u16(localAt + 28);
+        const QByteArray body = data.mid(dataAt, size);
+        QCOMPARE(body, wantData.at(i));
+        QCOMPARE(crcOf(body), crc);
+        p += 46 + nameLen + u16(p + 30) + u16(p + 32);
+    }
+
+    // A failed run leaves no archive behind.
+    QVERIFY(writeZip(tmp.path() + "/none.zip", {tmp.path() + "/src/missing.txt"}).error.size() > 0);
+    QVERIFY(!QFile::exists(tmp.path() + "/none.zip"));
+    QVERIFY(!QFile::exists(tmp.path() + "/none.zip.part"));
+}
+
+void TestLibraryDb::shortcutPointsToTarget() {
+#ifdef Q_OS_WIN
+    QTemporaryDir tmp;
+    const QString target = makeFile(tmp.path(), "app/program.exe", "x");
+    const QString link = tmp.path() + "/Send to entry.lnk";
+    QString err;
+    QVERIFY2(platform::createShortcut(link, target, "test", &err), qPrintable(err));
+    QVERIFY(QFileInfo(link).isShortcut());
+    QCOMPARE(QDir::cleanPath(QFileInfo(link).symLinkTarget()).toLower(), QDir::cleanPath(target).toLower());
+    QVERIFY(!platform::sendToFolder().isEmpty());
+#else
+    QSKIP("Windows only");
+#endif
+}
+
+namespace {
+
+bool makeForeignDb(const QString& path, bool wal, const QString& conn) {
+    bool ok = false;
+    {
+        QSqlDatabase d = QSqlDatabase::addDatabase("QSQLITE", conn);
+        d.setDatabaseName(path);
+        if (d.open()) {
+            QSqlQuery q(d);
+            ok = (!wal || (q.exec("PRAGMA journal_mode=WAL") && q.next())) &&
+                 q.exec("CREATE TABLE something(x INTEGER)") && q.exec("INSERT INTO something VALUES(1)");
+        }
+        d.close();
+    }
+    QSqlDatabase::removeDatabase(conn);
+    return ok;
+}
+
+// Tables and journal mode of a database file, read without our code.
+bool inspectDb(const QString& path, const QString& conn, QStringList* tables, QString* mode) {
+    bool ok = false;
+    {
+        QSqlDatabase d = QSqlDatabase::addDatabase("QSQLITE", conn);
+        d.setDatabaseName(path);
+        if (d.open()) {
+            QSqlQuery q(d);
+            if (q.exec("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")) {
+                while (q.next())
+                    *tables << q.value(0).toString();
+                ok = q.exec("PRAGMA journal_mode") && q.next();
+                if (ok)
+                    *mode = q.value(0).toString().toLower();
+            }
+        }
+        d.close();
+    }
+    QSqlDatabase::removeDatabase(conn);
+    return ok;
+}
+
+qint64 idOf(const QList<FileRecord>& rows, const QString& name) {
+    for (const FileRecord& r : rows)
+        if (r.name == name)
+            return r.id;
+    return -1;
+}
+
+}  // namespace
+
+void TestLibraryDb::createRefusesForeignFile() {
+    QTemporaryDir tmp;
+    const QString plain = tmp.path() + "/plain.db";
+    const QString wal = tmp.path() + "/wal.db";
+    QVERIFY(makeForeignDb(plain, false, "t_mk_plain"));
+    QVERIFY(makeForeignDb(wal, true, "t_mk_wal"));
+
+    // "Create library" pointed at another program's database: refused, file untouched.
+    QString err;
+    LibraryDb db("t_create_foreign");
+    QVERIFY(!db.open(plain, true, &err));
+    QVERIFY(!err.isEmpty());
+    err.clear();
+    QVERIFY(!db.open(wal, true, &err));
+    QVERIFY(!err.isEmpty());
+    QVERIFY(!LibraryDb::validate(wal, &err));
+
+    QStringList tables;
+    QString mode;
+    QVERIFY(inspectDb(plain, "t_insp_plain", &tables, &mode));
+    QCOMPARE(tables, QStringList({"something"}));
+    tables.clear();
+    QVERIFY(inspectDb(wal, "t_insp_wal", &tables, &mode));
+    QCOMPARE(tables, QStringList({"something"}));
+    QCOMPARE(mode, QString("wal"));  // the journal mode is stored in the file: not switched
+
+    // An empty file becomes a library; an existing library opens with create=true too.
+    const QString empty = tmp.path() + "/empty.db";
+    {
+        QFile f(empty);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+    }
+    QVERIFY2(db.open(empty, true, &err), qPrintable(err));
+    db.close();
+    QVERIFY2(db.open(empty, true, &err), qPrintable(err));
+    db.close();
+}
+
+void TestLibraryDb::orphansAndNoteZero() {
+    QTemporaryDir tmp;
+    const QString a = makeFile(tmp.path(), "a.txt", "1");
+    const QString b = makeFile(tmp.path(), "b.txt", "2");
+    const QString c = makeFile(tmp.path(), "c.txt", "3");
+    LibraryDb db("t_orphans");
+    QString err;
+    QVERIFY2(db.open(tmp.path() + "/lib.db", true, &err), qPrintable(err));
+
+    // A note that is just "0" is a note, also for a file not in the library yet.
+    QCOMPARE(db.setNote({a}, "0", &err), 1);
+    QList<FileRecord> rows = db.query(QueryParams(), &err);
+    QCOMPARE(names(rows), QStringList({"a.txt"}));
+    QCOMPARE(rows.first().note, QString("0"));
+
+    // Deleting a tag drops only the files left with nothing to keep.
+    QVERIFY(db.addTags({a, b, c}, {"gone"}, &err));
+    QVERIFY(db.addTags({c}, {"other"}, &err));
+    QCOMPARE(db.setRating({b}, 3, &err), 1);
+    QCOMPARE(db.deleteTag("gone", &err), 3);
+    rows = db.query(QueryParams(), &err);
+    QCOMPARE(names(rows), QStringList({"a.txt", "b.txt", "c.txt"}));  // note / rating / other tag
+
+    // Removing the last tag of a file drops the file and the unused tag.
+    QVERIFY(db.removeTags({idOf(rows, "c.txt")}, {"other"}, &err));
+    rows = db.query(QueryParams(), &err);
+    QCOMPARE(names(rows), QStringList({"a.txt", "b.txt"}));
+    QVERIFY(db.allTags(&err).isEmpty());
+
+    // Removing a file drops a tag that only it had.
+    QVERIFY(db.addTags({a}, {"solo"}, &err));
+    QVERIFY(db.removeFiles({idOf(rows, "a.txt")}, &err));
+    QVERIFY(db.allTags(&err).isEmpty());
+    QCOMPARE(names(db.query(QueryParams(), &err)), QStringList({"b.txt"}));
+    QVERIFY(err.isEmpty());
+}
+
+void TestLibraryDb::checkFilesFolderByFolder() {
+    QTemporaryDir tmp;
+    QStringList all;
+    for (int i = 0; i < 12; ++i)  // enough files to read the folder as a whole
+        all << makeFile(tmp.path(), QString("big/f%1.txt").arg(i), "x");
+    makeFile(tmp.path(), "big/untracked.txt", "u");
+    const QString one = makeFile(tmp.path(), "small/one.txt", "1");
+    const QString two = makeFile(tmp.path(), "small/two.txt", "2");
+    all << one << two;
+    for (int i = 0; i < 9; ++i)
+        all << makeFile(tmp.path(), QString("gone/deep/g%1.txt").arg(i), "g");
+
+    LibraryDb db("t_checkdirs");
+    QString err;
+    QVERIFY2(db.open(tmp.path() + "/lib.db", true, &err), qPrintable(err));
+    QVERIFY(db.addTags(all, {"t"}, &err));
+    int changed = -1;
+    QCOMPARE(db.checkFiles(&err, &changed), 0);
+    QCOMPARE(changed, 0);
+
+    QVERIFY(QFile::remove(all.at(3)));  // read folder: one file gone ...
+    {
+        QFile f(all.at(5));  // ... and one changed
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("longer");
+    }
+    QVERIFY(QFile::remove(two));                               // checked file by file
+    QVERIFY(QDir(tmp.path() + "/gone").removeRecursively());  // a whole folder tree
+    QCOMPARE(db.checkFiles(&err, &changed), 1 + 1 + 9);
+    QCOMPARE(changed, 1 + 1 + 1 + 9);
+    for (const FileRecord& r : db.query(QueryParams(), &err)) {
+        const bool gone = r.name == "f3.txt" || r.name == "two.txt" || r.name.startsWith('g');
+        QCOMPARE(r.missing, gone);
+        if (r.name == "f5.txt")
+            QCOMPARE(r.size, qint64(6));
+    }
+
+    makeFile(tmp.path(), "small/two.txt", "2");  // back again
+    QCOMPARE(db.checkFiles(&err, &changed), 10);
+    QCOMPARE(changed, 1);
+    QVERIFY(err.isEmpty());
+}
+
+void TestLibraryDb::filterIgnoresCaseOfAnyLetter() {
+    // SQLite's NOCASE only knows A-Z; the search must also match other letters.
+    QTemporaryDir tmp;
+    const QString summer = QString::fromUtf16(u"\u00C9t\u00E9 2026.txt");  // "Ete 2026.txt" with accents
+    const QString a = makeFile(tmp.path(), summer, "1");
+    const QString b = makeFile(tmp.path(), "other.txt", "2");
+    LibraryDb db("t_unicode");
+    QString err;
+    QVERIFY2(db.open(tmp.path() + "/lib.db", true, &err), qPrintable(err));
+    QVERIFY(db.addTags({a}, {QString::fromUtf16(u"\u00C4rger")}, &err));
+    QVERIFY(db.addTags({b}, {"x"}, &err));
+
+    QueryParams p;
+    p.nameFilter = QString::fromUtf16(u"\u00C9T\u00C9");
+    QCOMPARE(names(db.query(p, &err)), QStringList({summer}));
+    p = QueryParams();
+    p.tags = {QString::fromUtf16(u"\u00E4rger")};
+    QCOMPARE(names(db.query(p, &err)), QStringList({summer}));
+    p = QueryParams();
+    p.excludeTags = {QString::fromUtf16(u"\u00C4RGER")};
+    QCOMPARE(names(db.query(p, &err)), QStringList({"other.txt"}));
+}
+
+void TestLibraryDb::naturalOrder() {
+    QVERIFY(naturalCompare(u"file2", u"file10") < 0);
+    QVERIFY(naturalCompare(u"file10", u"file2") > 0);
+    QVERIFY(naturalCompare(u"file", u"file1") < 0);
+    QVERIFY(naturalCompare(u"a", u"b") < 0);
+    QVERIFY(naturalCompare(u"x1y2", u"x1y10") < 0);
+    QCOMPARE(naturalCompare(u"same 7", u"same 7"), 0);
+    QVERIFY(naturalCompare(u"img1", u"img01") < 0);    // same number: fewer zeros first ...
+    QVERIFY(naturalCompare(u"img01b", u"img1c") < 0);  // ... but only if nothing else differs
+    QVERIFY(naturalCompare(u"99999999999999999999", u"100000000000000000000") < 0);  // > 64 bits
+
+    QStringList files = {"photo10.jpg", "photo2.jpg", "photo1.jpg", "photo 3.jpg"};
+    std::sort(files.begin(), files.end(),
+              [](const QString& x, const QString& y) { return naturalCompare(x, y) < 0; });
+    QCOMPARE(files, QStringList({"photo 3.jpg", "photo1.jpg", "photo2.jpg", "photo10.jpg"}));
+
+    // The common start is skipped in one go; a number it ends in still counts whole.
+    QVERIFY(naturalCompare(u"c:/photos/2024/img12.jpg", u"c:/photos/2024/img123.jpg") < 0);
+    QVERIFY(naturalCompare(u"c:/photos/2024/img9.jpg", u"c:/photos/2024/img10.jpg") < 0);
+    QVERIFY(naturalCompare(u"c:/photos/2024/img10.jpg", u"c:/photos/2024/img9.jpg") > 0);
+    QVERIFY(naturalCompare(u"dir/a001b", u"dir/a01c") < 0);  // same number, then b < c
+    QVERIFY(naturalCompare(u"dir/a01b", u"dir/a001b") < 0);  // only the zeros differ
+    QVERIFY(naturalCompare(u"x12", u"x12a") < 0);
+    QVERIFY(naturalCompare(u"12", u"12") == 0);
+    QCOMPARE(naturalCompare(QStringView(), QStringView()), 0);
+    QVERIFY(naturalCompare(QStringView(), u"a") < 0);
+}
+
+void TestLibraryDb::pathHelpers() {
+    QVERIFY(pathIsUnder("C:/a/b.txt", "C:/a"));
+    QVERIFY(pathIsUnder("C:/A/b.txt", "c:/a"));
+    QVERIFY(pathIsUnder("C:/a", "C:/a"));
+    QVERIFY(pathIsUnder("C:/x.txt", "C:/"));
+    QVERIFY(!pathIsUnder("C:/ab/c.txt", "C:/a"));
+    QCOMPARE(parentPath("C:/a/b.txt"), QString("C:/a"));
+    QCOMPARE(parentPath("C:/b.txt"), QString("C:/"));
+    QCOMPARE(parentPath("//server/share/f.txt"), QString("//server/share"));
+    QCOMPARE(parentPath("/x.txt"), QString("/"));
+    QVERIFY(parentPath("x.txt").isEmpty());
+
+    // lowerCase() gives exactly what toLower() gives, also beyond ASCII.
+    const QStringList samples = {QString(), "", "c:/already/lower.txt", "C:/Users/Me/Photo 1.JPG",
+                                 QString::fromUtf16(u"D:/\u00C9t\u00E9/\u0130stanbul.TXT"),
+                                 QString::fromUtf16(u"ABC\u03A3\u039F\u03A6\u0399\u0391"),
+                                 "MIXED/\x7F/END"};
+    for (const QString& s : samples)
+        QCOMPARE(lowerCase(s), s.toLower());
+    const QString lower = "no/capitals/here.txt";
+    QVERIFY(lowerCase(lower).isSharedWith(lower));  // nothing to change: not copied
+}
+
+void TestLibraryDb::statFileMatchesQFileInfo() {
+    QTemporaryDir tmp;
+    const QString f = makeFile(tmp.path(), "s.txt", "12345");
+    platform::FileStat st;
+    QVERIFY(platform::statFile(f, true, &st));
+    QCOMPARE(st.size, qint64(5));
+    QCOMPARE(st.mtime, QFileInfo(f).lastModified().toSecsSinceEpoch());
+    if (platform::hasStableFileIds(platform::driveRootOf(f)))
+        QCOMPARE(st.key, platform::fileKey(f));
+    QVERIFY(platform::statFile(f, false, &st));
+    QVERIFY(st.key.isEmpty());
+    QVERIFY(!platform::statFile(tmp.path(), true, &st));  // a folder
+    QVERIFY(!platform::statFile(tmp.path() + "/nope.txt", true, &st));
 }
 
 QTEST_GUILESS_MAIN(TestLibraryDb)

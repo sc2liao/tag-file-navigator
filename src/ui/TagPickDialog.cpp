@@ -1,5 +1,7 @@
 #include "TagPickDialog.h"
 
+#include "TagChips.h"
+
 #include <QDialogButtonBox>
 #include <QLabel>
 #include <QLineEdit>
@@ -36,6 +38,13 @@ TagPickDialog::TagPickDialog(const QString& title, const QString& prompt,
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(buttons);
+}
+
+void TagPickDialog::setTagColors(const QHash<QString, QString>& colors) {
+    for (int i = 0; i < m_list->count(); ++i) {
+        QListWidgetItem* item = m_list->item(i);
+        item->setIcon(tagchips::swatch(colors.value(item->text().toLower())));
+    }
 }
 
 QStringList TagPickDialog::selectedTags() const {

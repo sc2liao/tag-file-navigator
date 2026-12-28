@@ -1,9 +1,9 @@
 #include "platform.h"
 
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
-#include <QProcess>
 #include <QUrl>
 
 #ifdef Q_OS_WIN
@@ -14,6 +14,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shlobj.h>
 #endif
 
 namespace tagnav::platform {
@@ -100,6 +101,53 @@ QString fileKey(const QString& path) {
 #endif
 }
 
+namespace {
+bool statWithQt(const QString& path, FileStat* out) {
+    const QFileInfo fi(path);
+    if (!fi.isFile())
+        return false;
+    out->size = fi.size();
+    out->mtime = fi.lastModified().toSecsSinceEpoch();
+    out->key.clear();
+    return true;
+}
+}  // namespace
+
+bool statFile(const QString& path, bool wantKey, FileStat* out) {
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators(path);
+    HANDLE h = CreateFileW(wide(native), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return statWithQt(path, out);  // e.g. no permission to open it: no key then
+    BY_HANDLE_FILE_INFORMATION info;
+    const bool ok = GetFileInformationByHandle(h, &info) != 0;
+    CloseHandle(h);
+    if (!ok)
+        return statWithQt(path, out);
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        return false;
+    out->size = static_cast<qint64>((static_cast<quint64>(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
+    // FILETIME: 100 ns steps since 1601. Same seconds as QFileInfo::lastModified().
+    const quint64 ft = (static_cast<quint64>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                       info.ftLastWriteTime.dwLowDateTime;
+    constexpr qint64 kEpochDiff = Q_INT64_C(116444736000000000);  // 1601 -> 1970
+    out->mtime = ft == 0 ? 0 : (static_cast<qint64>(ft) - kEpochDiff) / 10000000;
+    out->key.clear();
+    if (wantKey && (info.nFileIndexHigh || info.nFileIndexLow)) {
+        out->key = QStringLiteral("%1:%2%3")
+                       .arg(static_cast<qulonglong>(info.dwVolumeSerialNumber), 0, 16)
+                       .arg(static_cast<qulonglong>(info.nFileIndexHigh), 8, 16, QLatin1Char('0'))
+                       .arg(static_cast<qulonglong>(info.nFileIndexLow), 8, 16, QLatin1Char('0'));
+    }
+    return true;
+#else
+    Q_UNUSED(wantKey);
+    return statWithQt(path, out);
+#endif
+}
+
 QHash<QString, QString> localVolumes() {
     QHash<QString, QString> out;
 #ifdef Q_OS_WIN
@@ -168,12 +216,23 @@ QString pathForFileKey(const QString& key, const QHash<QString, QString>& volume
 
 void showInFileManager(const QString& path) {
 #ifdef Q_OS_WIN
-    const QString native = QDir::toNativeSeparators(path);
-    QProcess::startDetached(QStringLiteral("explorer.exe"),
-                            {QStringLiteral("/select,%1").arg(native)});
-#else
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+    // The shell API instead of "explorer /select,<path>": no command line to quote
+    // (commas and spaces in names), and an already open Explorer window is reused.
+    const QString native = QDir::toNativeSeparators(QDir::cleanPath(path));
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool shown = false;
+    if (PIDLIST_ABSOLUTE item = ILCreateFromPathW(wide(native))) {
+        AllowSetForegroundWindow(ASFW_ANY);  // let Explorer come to the front
+        shown = SUCCEEDED(SHOpenFolderAndSelectItems(item, 0, nullptr, 0));
+        ILFree(item);
+    }
+    if (SUCCEEDED(init))
+        CoUninitialize();
+    if (shown)
+        return;
 #endif
+    // Not on Windows, or the item is gone: open its folder at least.
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
 }
 
 }  // namespace tagnav::platform

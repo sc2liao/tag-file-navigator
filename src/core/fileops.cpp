@@ -393,6 +393,51 @@ bool openWithDialog(const QString& path, quintptr parentWindow) {
     return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED);
 }
 
+QString sendToFolder() {
+    PWSTR dir = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_SendTo, 0, nullptr, &dir)) || !dir)
+        return QString();
+    const QString out = QDir::cleanPath(QDir::fromNativeSeparators(QString::fromWCharArray(dir)));
+    CoTaskMemFree(dir);
+    return out;
+}
+
+bool createShortcut(const QString& lnkPath, const QString& target, const QString& description,
+                    QString* err) {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IShellLinkW* link = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link));
+    if (SUCCEEDED(hr)) {
+        const QString nativeTarget = nativeOf(target);
+        const QString workDir = nativeOf(QFileInfo(target).absolutePath());
+        link->SetPath(wide(nativeTarget));
+        link->SetWorkingDirectory(wide(workDir));
+        link->SetDescription(wide(description));
+        link->SetIconLocation(wide(nativeTarget), 0);
+        IPersistFile* file = nullptr;
+        hr = link->QueryInterface(IID_PPV_ARGS(&file));
+        if (SUCCEEDED(hr)) {
+            const QString nativeLnk = nativeOf(lnkPath);
+            hr = file->Save(wide(nativeLnk), TRUE);
+            file->Release();
+        }
+        link->Release();
+    }
+    if (SUCCEEDED(init))
+        CoUninitialize();
+    if (FAILED(hr)) {
+        if (err)
+            *err = QStringLiteral("Could not create the shortcut (0x%1).")
+                       .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    return true;
+}
+
+void allowOtherToForeground() {
+    AllowSetForegroundWindow(ASFW_ANY);
+}
+
 #else  // ---------------------------------------------------------------------
 
 namespace {
@@ -492,6 +537,22 @@ bool openWithDialog(const QString& path, quintptr parentWindow) {
     Q_UNUSED(parentWindow);
     return false;
 }
+
+QString sendToFolder() {
+    return QString();
+}
+
+bool createShortcut(const QString& lnkPath, const QString& target, const QString& description,
+                    QString* err) {
+    Q_UNUSED(lnkPath);
+    Q_UNUSED(target);
+    Q_UNUSED(description);
+    if (err)
+        *err = QStringLiteral("Shortcuts are only supported on Windows.");
+    return false;
+}
+
+void allowOtherToForeground() {}
 
 #endif
 

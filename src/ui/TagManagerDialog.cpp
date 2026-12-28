@@ -1,5 +1,6 @@
 #include "TagManagerDialog.h"
 
+#include "TagChips.h"
 #include "core/LibraryDb.h"
 #include "core/LibraryManager.h"
 
@@ -122,14 +123,19 @@ void TagManagerDialog::refresh() {
     const QList<TagInfo> tags = m_manager->mergedTags();
     m_table->setRowCount(static_cast<int>(tags.size()));
     for (int i = 0; i < tags.size(); ++i) {
-        m_table->setItem(i, ColName, new QTableWidgetItem(tags.at(i).name));
+        auto* name = new QTableWidgetItem(tags.at(i).name);
+        name->setIcon(tagchips::swatch(tags.at(i).color));
+        m_table->setItem(i, ColName, name);
         m_table->setItem(i, ColFiles, new CountItem(tags.at(i).count));
     }
     m_table->setSortingEnabled(true);
 
+    // One selection for all kept rows: selectRow() would replace it row by row.
+    QItemSelection sel;
     for (int i = 0; i < m_table->rowCount(); ++i)
         if (keep.contains(m_table->item(i, ColName)->text().toLower()))
-            m_table->selectRow(i);
+            sel.select(m_table->model()->index(i, ColName), m_table->model()->index(i, ColName));
+    m_table->selectionModel()->select(sel, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     applyFilter();
     updateButtons();
 }
@@ -212,7 +218,8 @@ bool TagManagerDialog::confirmDelete(QWidget* parent, const QStringList& names, 
     return QMessageBox::question(
                parent, tr("Delete tags"),
                tr("Remove %1 from every file (%n file(s))?\n\nThe files themselves are not changed. "
-                  "Files left without any tag are no longer listed. Ctrl+Z brings the tags back.",
+                  "Files left with no tag, rating or note are no longer listed. Ctrl+Z brings the "
+                  "tags back.",
                   nullptr, files)
                    .arg(list)) == QMessageBox::Yes;
 }

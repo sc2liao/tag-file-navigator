@@ -8,6 +8,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QString>
+#include <QVariant>
 
 namespace tagnav {
 
@@ -27,7 +28,9 @@ namespace tagnav {
 //   * Any other library: paths are stored absolute ("C:/Users/me/a.txt").
 class LibraryDb {
 public:
-    static constexpr int kSchemaVersion = 1;
+    // 2: tags.color (tag colours). 3: files.rating, files.note.
+    // Older versions are migrated in place by ensureSchema().
+    static constexpr int kSchemaVersion = 3;
 
     explicit LibraryDb(const QString& connectionName);
     ~LibraryDb();
@@ -42,7 +45,8 @@ public:
     static bool validate(const QString& dbPath, QString* err);
 
     // create == false: the file must exist and already be a TagNavigator DB.
-    // create == true : creates folders, file and schema if missing.
+    // create == true : creates folders, file and schema if missing. An existing,
+    // non-empty file must still be a TagNavigator DB (it is never changed otherwise).
     bool open(const QString& dbPath, bool create, QString* err);
     void close();
     bool isOpen() const { return m_open; }
@@ -70,11 +74,23 @@ public:
     // Removes the tag from every file (files left without tags are dropped).
     // Returns the number of files that had it, or -1 on error.
     int deleteTag(const QString& name, QString* err);
+    // Sets (or with "" clears) the colour of a tag, "#RRGGBB". Returns the number
+    // of tags changed (0 if this library does not have the tag), or -1 on error.
+    int setTagColor(const QString& name, const QString& color, QString* err);
+
+    // Star rating (0..5, 0 clears) / note ("" clears) of files. Files not yet in
+    // the library are added if they exist on disk (a file with a rating or note
+    // is kept even without tags). Returns the number of files changed, or -1.
+    int setRating(const QStringList& absPaths, int rating, QString* err);
+    int setNote(const QStringList& absPaths, const QString& note, QString* err);
 
     QList<TagInfo> allTags(QString* err);
+    // Files with their tags, in id order, filtered as QueryFilter does.
     QList<FileRecord> query(const QueryParams& params, QString* err);
 
     // Re-checks every tracked file: sets the missing flag, refreshes size/mtime.
+    // Folders with many tracked files are read once instead of file by file, and
+    // a missing folder (or drive) costs one check for all files in it.
     // Returns the number of missing files, or -1 on error. changedRows (optional)
     // receives the number of rows that were updated.
     int checkFiles(QString* err, int* changedRows = nullptr);
@@ -95,18 +111,29 @@ public:
     QJsonObject exportJson(const QString& displayName, QString* err);
 
 private:
+    class Transaction;  // rolls back unless committed (see LibraryDb.cpp)
+    struct Writer;      // statements to add files and tags, prepared once per call
+
     QSqlDatabase db() const;
+    bool isOurs(QString* err);  // the meta row app='tagnav' exists
     bool ensureSchema(bool create, QString* err);
     bool exec(const QString& sql, QString* err);
+    bool prepare(QSqlQuery& q, const QString& sql, QString* err);
     bool fail(const QSqlQuery& q, QString* err);
     void noteError(const QSqlError& e);
     void setErr(QString* err, const QString& text);
 
-    qint64 upsertFile(const QString& rel, qint64 size, qint64 mtime, const QString& key,
+    qint64 upsertFile(Writer& w, const QString& rel, qint64 size, qint64 mtime, const QString& key,
                       bool missing, QString* err);
-    bool attachTags(qint64 fileId, const QStringList& tags, QHash<QString, qint64>& cache,
-                    QString* err);
-    bool cleanupOrphans(QString* err);
+    bool attachTags(Writer& w, qint64 fileId, const QStringList& tags, QString* err);
+    // A file is kept while it has a tag, a rating or a note; a tag while a file has it.
+    // Only the given files are checked (whole-table scans were slow at scale).
+    bool dropOrphanFiles(const QList<qint64>& fileIds, QString* err);
+    bool dropUnusedTags(QString* err);
+    // Sets one column ("rating" or "note") of the given files, see setRating().
+    int setFileValue(const QStringList& absPaths, const char* column, const QVariant& value,
+                     QString* err);
+    bool wantKey(const QString& absPath);  // does the file's drive keep stable file ids?
     QString keyFor(const QString& absPath);
     qint64 tagId(const QString& name, QString* err);  // 0 = no such tag, -1 = error
 

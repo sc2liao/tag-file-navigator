@@ -24,20 +24,23 @@ public:
     void setPath(const QString& path);
     void open(bool create);
     void closeDb();
-    void query(quint64 token, QueryParams params);
+    void query(quint64 token, QueryParams params, QString libraryName);
     void loadTags();
     void tagFiles(QStringList paths, QStringList tags);
     void untag(QList<qint64> ids, QStringList tags);
     void removeFiles(QList<qint64> ids);
     void relocate(QList<QPair<qint64, QString>> moves);
-    void checkFiles();
     void relinkMissing(QStringList dirs);
     void renameTag(QString from, QString to);
     void deleteTag(QString name);
+    void setTagColor(QString name, QString color);
+    void setRating(QStringList paths, int rating);
+    void setNote(QStringList paths, QString note);
     // Missing-file check plus automatic re-link of moved/renamed files.
     // verbose: also report the number of files still missing.
     void autoMaintain(bool verbose);
-    void exportTo(QString file, QString displayName, bool silent);
+    // keepDays > 0: first keep the file being replaced as a dated daily copy.
+    void exportTo(QString file, QString displayName, bool silent, int keepDays);
 
 signals:
     void opened(bool ok, QString error);
@@ -100,12 +103,15 @@ public:
     void untag(const QList<qint64>& ids, const QStringList& tags);
     void removeFiles(const QList<qint64>& ids);
     void relocate(const QList<QPair<qint64, QString>>& moves);  // files moved/renamed on disk
-    void checkFiles();
     void relinkMissing(const QStringList& dirs);
     void renameTag(const QString& from, const QString& to);
     void deleteTag(const QString& name);
+    void setTagColor(const QString& name, const QString& color);
+    void setRating(const QStringList& absPaths, int rating);
+    void setNote(const QStringList& absPaths, const QString& note);
     void autoMaintain(bool verbose);
-    void exportJson(const QString& file, bool silent);
+    // Readable JSON copy. keepDays > 0 keeps that many dated daily copies of it.
+    void exportJson(const QString& file, bool silent, int keepDays = 0);
 
 signals:
     void stateChanged();

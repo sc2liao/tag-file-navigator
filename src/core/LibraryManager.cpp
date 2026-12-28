@@ -1,10 +1,14 @@
 #include "LibraryManager.h"
 
+#include "QueryFilter.h"
+#include "appsettings.h"
+#include "pathutil.h"
 #include "platform.h"
 
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QMap>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
@@ -16,30 +20,24 @@ namespace tagnav {
 
 namespace {
 
-QSettings makeSettings() {
-    return QSettings(QSettings::IniFormat, QSettings::UserScope, QStringLiteral("TagNavigator"),
-                     QStringLiteral("TagNavigator"));
-}
-
-// Tokens with this bit set belong to the unfiltered "all tagged files" query.
-constexpr quint64 kAllBit = Q_UINT64_C(1) << 63;
-
-bool pathUnder(const QString& path, const QString& dir) {
-    if (!path.startsWith(dir, Qt::CaseInsensitive))
-        return false;
-    return path.size() == dir.size() || dir.endsWith(QLatin1Char('/')) ||
-           path.at(dir.size()) == QLatin1Char('/');
-}
+constexpr int kBackupDays = 7;  // daily copies kept next to each backup
 
 }  // namespace
 
 LibraryManager::LibraryManager(QObject* parent) : QObject(parent) {
+    // Edits arrive in bursts: read a changed library again once they settle.
     m_reloadTimer.setSingleShot(true);
     m_reloadTimer.setInterval(150);
-    connect(&m_reloadTimer, &QTimer::timeout, this, &LibraryManager::reload);
+    connect(&m_reloadTimer, &QTimer::timeout, this, &LibraryManager::reloadChanged);
 
+    // Answers of several libraries close together make one update of the window.
+    m_publishTimer.setSingleShot(true);
+    m_publishTimer.setInterval(20);
+    connect(&m_publishTimer, &QTimer::timeout, this, &LibraryManager::publish);
+
+    // Not restarted by later changes: a busy session still gets a backup every 10 min.
     m_backupTimer.setSingleShot(true);
-    m_backupTimer.setInterval(3000);
+    m_backupTimer.setInterval(10 * 60 * 1000);
     connect(&m_backupTimer, &QTimer::timeout, this, &LibraryManager::writeBackups);
 
     // Safety net for files moved in Explorer while the app is open in the background.
@@ -49,6 +47,12 @@ LibraryManager::LibraryManager(QObject* parent) : QObject(parent) {
 
     m_backupDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
                   QStringLiteral("/backups");
+}
+
+LibraryManager::~LibraryManager() {
+    // Posted before the libraries are destroyed: each worker finishes the export
+    // before it closes its database (see Library::~Library).
+    flushBackups();
 }
 
 // ---------------------------------------------------------------------------
@@ -76,7 +80,7 @@ bool LibraryManager::isBusy() const {
 }
 
 void LibraryManager::load() {
-    QSettings s = makeSettings();
+    QSettings s = appSettings();
     const int n = s.beginReadArray(QStringLiteral("libraries"));
     for (int i = 0; i < n; ++i) {
         s.setArrayIndex(i);
@@ -109,7 +113,7 @@ void LibraryManager::load() {
 }
 
 void LibraryManager::saveSettings() {
-    QSettings s = makeSettings();
+    QSettings s = appSettings();
     s.remove(QStringLiteral("libraries"));
     s.beginWriteArray(QStringLiteral("libraries"));
     for (int i = 0; i < m_libs.size(); ++i) {
@@ -143,11 +147,16 @@ Library* LibraryManager::addLibrary(const QString& dbPath, const QString& name, 
             return nullptr;
         }
     }
-    if (!create) {
+    // "Create" on an existing, non-empty file (the save dialog asked to replace
+    // it) must not turn someone else's database into a library: it has to be ours.
+    const QFileInfo existing(path);
+    if (!create || (existing.exists() && existing.size() > 0)) {
         QString verr;
         if (!LibraryDb::validate(path, &verr)) {
             if (err)
-                *err = verr;
+                *err = create ? tr("This file already exists and is not a Tag Navigator library. "
+                                   "Choose another file name.")
+                              : verr;
             return nullptr;
         }
     }
@@ -176,14 +185,14 @@ void LibraryManager::removeLibrary(Library* lib) {
     if (!lib || lib == m_local)
         return;
     m_libs.removeAll(lib);
-    m_results.remove(lib->id());
     m_tags.remove(lib->id());
     m_allResults.remove(lib->id());
+    m_loadToken.remove(lib->id());
+    m_backupDue.remove(lib->id());
     lib->deleteLater();
     saveSettings();
-    emitResults();
-    emitTags();
-    emitAll();
+    m_rowsDirty = m_tagsDirty = true;
+    publish();
     emit librariesChanged();
     emit busyChanged(isBusy());
 }
@@ -194,7 +203,7 @@ Library* LibraryManager::libraryForPath(const QString& absPath) const {
     int bestLen = -1;
     for (Library* lib : m_libs) {
         const QString root = lib->root();
-        if (root.isEmpty() || !pathUnder(p, root))
+        if (root.isEmpty() || !pathIsUnder(p, root))
             continue;
         if (root.size() > bestLen) {
             best = lib;
@@ -271,25 +280,36 @@ void LibraryManager::tryRelocate(Library* lib) {
 
 void LibraryManager::setQuery(const QueryParams& params) {
     m_params = params;
-    ++m_token;
-    m_results.clear();
+    emitResults(allRows());
+}
+
+void LibraryManager::loadLibrary(Library* lib) {
+    const quint64 token = ++m_tokenCounter;
+    m_loadToken.insert(lib->id(), token);
+    lib->query(token, QueryParams());
+    lib->loadTags();
+}
+
+void LibraryManager::reload() {
+    m_changed.clear();
     bool any = false;
     for (Library* lib : std::as_const(m_libs)) {
         if (lib->state() != Library::State::Online)
             continue;
         any = true;
-        lib->query(m_token, m_params);
+        loadLibrary(lib);
     }
-    if (!any)
-        emitResults();
+    if (!any) {
+        m_rowsDirty = m_tagsDirty = true;
+        publish();
+    }
 }
 
-void LibraryManager::reload() {
-    setQuery(m_params);
-    queryAll();
+void LibraryManager::reloadChanged() {
+    const QSet<QString> changed = std::exchange(m_changed, {});
     for (Library* lib : std::as_const(m_libs))
-        if (lib->state() == Library::State::Online)
-            lib->loadTags();
+        if (changed.contains(lib->id()) && lib->state() == Library::State::Online)
+            loadLibrary(lib);
 }
 
 void LibraryManager::onStateChanged() {
@@ -299,9 +319,7 @@ void LibraryManager::onStateChanged() {
             lib->setVolumeSerial(platform::volumeSerial(platform::driveRootOf(lib->root())));
             saveSettings();
         }
-        lib->loadTags();
-        lib->query(m_token, m_params);
-        queryAll();
+        loadLibrary(lib);
         // A library (re)connected: files may have been moved meanwhile.
         QTimer::singleShot(3000, lib, [lib] {
             if (lib->state() == Library::State::Online)
@@ -309,77 +327,92 @@ void LibraryManager::onStateChanged() {
         });
     } else if (lib) {
         // Offline or disabled: its files must disappear from the display at once.
-        m_results.remove(lib->id());
         m_tags.remove(lib->id());
         m_allResults.remove(lib->id());
-        emitResults();
-        emitTags();
-        emitAll();
+        m_loadToken.remove(lib->id());  // an answer still on its way is dropped
+        m_rowsDirty = m_tagsDirty = true;
+        publish();
     }
     emit librariesChanged();
 }
 
 void LibraryManager::onQueryFinished(Library* lib, quint64 token, QList<FileRecord> rows) {
-    if (token & kAllBit) {
-        if (token != m_allToken || lib->state() != Library::State::Online)
-            return;
-        m_allResults.insert(lib->id(), rows);
-        emitAll();
-        return;
-    }
-    if (token != m_token || lib->state() != Library::State::Online)
-        return;  // stale answer or the library went away meanwhile
-    m_results.insert(lib->id(), rows);
-    emitResults();
+    if (lib->state() != Library::State::Online || m_loadToken.value(lib->id()) != token)
+        return;  // stale answer, or the library went away meanwhile
+    m_allResults.insert(lib->id(), rows);
+    m_rowsDirty = true;
+    schedulePublish();
 }
 
 void LibraryManager::onTagsLoaded(Library* lib, QList<TagInfo> tags) {
     if (lib->state() != Library::State::Online)
         return;
     m_tags.insert(lib->id(), tags);
-    emitTags();
+    m_tagsDirty = true;
+    schedulePublish();
 }
 
-void LibraryManager::onDataChanged(Library*) {
+void LibraryManager::onDataChanged(Library* lib) {
+    m_changed.insert(lib->id());
     m_reloadTimer.start();
-    m_backupTimer.start();
+    if (lib->isLocal()) {
+        m_backupDue.insert(lib->id());
+        if (!m_backupTimer.isActive())
+            m_backupTimer.start();
+    }
 }
 
-void LibraryManager::queryAll() {
-    m_allToken = (++m_allCounter) | kAllBit;
-    bool any = false;
+void LibraryManager::schedulePublish() {
+    if (!m_publishTimer.isActive())
+        m_publishTimer.start();
+}
+
+void LibraryManager::publish() {
+    m_publishTimer.stop();
+    if (m_rowsDirty) {
+        m_rowsDirty = false;
+        const QList<FileRecord> all = allRows();
+        emit allFilesChanged(all);
+        emitResults(all);
+    }
+    if (m_tagsDirty) {
+        m_tagsDirty = false;
+        emit tagsChanged(mergedTags());
+    }
+}
+
+QList<FileRecord> LibraryManager::allRows() const {
+    QList<const QList<FileRecord>*> parts;
+    qsizetype total = 0;
     for (Library* lib : std::as_const(m_libs)) {
         if (lib->state() != Library::State::Online)
             continue;
-        any = true;
-        lib->query(m_allToken, QueryParams());
+        const auto it = m_allResults.constFind(lib->id());
+        if (it == m_allResults.constEnd() || it->isEmpty())
+            continue;
+        parts << &it.value();
+        total += it->size();
     }
-    if (!any)
-        emitAll();
-}
-
-void LibraryManager::emitAll() {
+    if (parts.size() == 1)
+        return *parts.first();  // shared, not copied
     QList<FileRecord> all;
-    for (Library* lib : std::as_const(m_libs)) {
-        if (lib->state() != Library::State::Online)
-            continue;
-        all += m_allResults.value(lib->id());
-    }
-    emit allFilesChanged(all);
+    all.reserve(total);
+    for (const QList<FileRecord>* p : std::as_const(parts))
+        all += *p;
+    return all;
 }
 
-void LibraryManager::emitResults() {
-    QList<FileRecord> all;
-    for (Library* lib : std::as_const(m_libs)) {
-        if (lib->state() != Library::State::Online)
-            continue;
-        all += m_results.value(lib->id());
+void LibraryManager::emitResults(const QList<FileRecord>& all) {
+    const QueryFilter filter(m_params);
+    if (filter.matchesAll()) {
+        emit resultsChanged(all);
+        return;
     }
-    emit resultsChanged(all);
-}
-
-void LibraryManager::emitTags() {
-    emit tagsChanged(mergedTags());
+    QList<FileRecord> rows;
+    for (const FileRecord& r : all)
+        if (filter.matches(r))
+            rows.append(r);
+    emit resultsChanged(rows);
 }
 
 QList<TagInfo> LibraryManager::mergedTags() const {
@@ -391,10 +424,13 @@ QList<TagInfo> LibraryManager::mergedTags() const {
         for (const TagInfo& t : m_tags.value(lib->id())) {
             const QString key = t.name.toLower();
             auto it = merged.find(key);
-            if (it == merged.end())
+            if (it == merged.end()) {
                 merged.insert(key, t);
-            else
+            } else {
                 it->count += t.count;
+                if (it->color.isEmpty())
+                    it->color = t.color;  // the first library that has a colour wins
+            }
         }
     }
     QList<TagInfo> list = merged.values();
@@ -421,26 +457,91 @@ QStringList LibraryManager::knownTags() const {
 // edits
 // ---------------------------------------------------------------------------
 
-bool LibraryManager::tagFiles(const QStringList& absPaths, const QStringList& tags, QString* err) {
+bool LibraryManager::forEachLibrary(const QStringList& absPaths,
+                                    const std::function<void(Library*, const QStringList&)>& apply,
+                                    QString* err) {
     QHash<Library*, QStringList> groups;
     for (const QString& p : absPaths)
         if (Library* lib = libraryForPath(p))
             groups[lib] << p;
-
     QStringList unavailable;
     for (auto it = groups.constBegin(); it != groups.constEnd(); ++it) {
         if (!usable(it.key())) {
             unavailable << it.key()->name();
             continue;
         }
-        it.key()->tagFiles(it.value(), tags);
+        apply(it.key(), it.value());
     }
-    if (!unavailable.isEmpty()) {
-        if (err)
-            *err = tr("Not saved, library not available: %1").arg(unavailable.join(QStringLiteral(", ")));
-        return false;
+    if (unavailable.isEmpty())
+        return true;
+    if (err)
+        *err = tr("Not saved, library not available: %1").arg(unavailable.join(QStringLiteral(", ")));
+    return false;
+}
+
+bool LibraryManager::tagFiles(const QStringList& absPaths, const QStringList& tags, QString* err) {
+    return forEachLibrary(
+        absPaths, [&tags](Library* lib, const QStringList& paths) { lib->tagFiles(paths, tags); }, err);
+}
+
+bool LibraryManager::setRating(const QStringList& absPaths, int rating, QString* err) {
+    return forEachLibrary(
+        absPaths, [rating](Library* lib, const QStringList& paths) { lib->setRating(paths, rating); }, err);
+}
+
+bool LibraryManager::setNote(const QStringList& absPaths, const QString& note, QString* err) {
+    return forEachLibrary(
+        absPaths, [&note](Library* lib, const QStringList& paths) { lib->setNote(paths, note); }, err);
+}
+
+QList<FileMeta> LibraryManager::metaUnder(const QStringList& pathsIn) const {
+    QList<FileMeta> out;
+    QStringList paths;
+    for (const QString& p : pathsIn)
+        paths << QDir::cleanPath(p);
+    for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
+        for (const FileRecord& r : it.value()) {
+            if (r.rating == 0 && r.note.isEmpty())
+                continue;
+            const QString& path = r.absPath;
+            for (const QString& p : std::as_const(paths)) {
+                if (pathIsUnder(path, p)) {
+                    out.append({path, r.rating, r.note});
+                    break;
+                }
+            }
+        }
     }
-    return true;
+    return out;
+}
+
+void LibraryManager::restoreMeta(const QList<FileMeta>& metas) {
+    // Grouped by value. Values that set something go first, clears last, so a
+    // file is never dropped (no tag, rating or note) between two steps.
+    QMap<int, QStringList> ratings;
+    QHash<QString, QStringList> notes;
+    for (const FileMeta& m : metas) {
+        ratings[m.rating] << m.path;
+        notes[m.note] << m.path;
+    }
+    QStringList errors;
+    auto note = [&](bool ok, const QString& err) {
+        if (!ok && !errors.contains(err))
+            errors << err;
+    };
+    QString err;
+    for (auto it = ratings.constBegin(); it != ratings.constEnd(); ++it)
+        if (it.key() > 0)
+            note(setRating(it.value(), it.key(), &err), err);
+    for (auto it = notes.constBegin(); it != notes.constEnd(); ++it)
+        if (!it.key().isEmpty())
+            note(setNote(it.value(), it.key(), &err), err);
+    if (ratings.contains(0))
+        note(setRating(ratings.value(0), 0, &err), err);
+    if (notes.contains(QString()))
+        note(setNote(notes.value(QString()), QString(), &err), err);
+    if (!errors.isEmpty())
+        emit message(errors.join(QStringLiteral("; ")));
 }
 
 void LibraryManager::untag(const QList<FileRecord>& rows, const QStringList& tags) {
@@ -472,6 +573,7 @@ void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, b
     QHash<QString, QStringList> adds;                             // tag list -> new paths
     QHash<QString, QStringList> addTags;                          // tag list key -> tags
     QList<FileRecord> removals;                                   // moved to another library
+    QList<FileMeta> metas;                                        // ratings/notes that go along
     QStringList unavailable;                                      // target libraries offline
 
     for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
@@ -479,10 +581,10 @@ void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, b
         if (!src || src->state() != Library::State::Online)
             continue;
         for (const FileRecord& r : it.value()) {
-            const QString path = QDir::cleanPath(r.absPath);
+            const QString& path = r.absPath;
             int best = -1;  // longest matching old path wins (folder merges post children too)
             for (int i = 0; i < moves.size(); ++i)
-                if (pathUnder(path, moves[i].first) &&
+                if (pathIsUnder(path, moves[i].first) &&
                     (best < 0 || moves[i].first.size() > moves[best].first.size()))
                     best = i;
             if (best < 0)
@@ -500,9 +602,13 @@ void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, b
                     unavailable << dst->name();
                 continue;
             }
-            const QString key = r.tags.join(QChar(31)).toLower();
-            adds[key] << newPath;
-            addTags.insert(key, r.tags);
+            if (!r.tags.isEmpty()) {
+                const QString key = lowerCase(r.tags.join(QChar(31)));
+                adds[key] << newPath;
+                addTags.insert(key, r.tags);
+            }
+            if (r.rating > 0 || !r.note.isEmpty())
+                metas.append({newPath, r.rating, r.note});
             if (!copied)
                 removals << r;
         }
@@ -513,6 +619,8 @@ void LibraryManager::pathsMoved(const QList<QPair<QString, QString>>& movesIn, b
 
     for (auto it = adds.constBegin(); it != adds.constEnd(); ++it)
         tagFiles(it.value(), addTags.value(it.key()), nullptr);
+    if (!metas.isEmpty())
+        restoreMeta(metas);
     if (!removals.isEmpty())
         removeFiles(removals);
     if (!unavailable.isEmpty())
@@ -529,9 +637,8 @@ void LibraryManager::pathsDeleted(const QStringList& pathsIn) {
     QList<FileRecord> gone;
     for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
         for (const FileRecord& r : it.value()) {
-            const QString path = QDir::cleanPath(r.absPath);
             for (const QString& p : std::as_const(paths)) {
-                if (pathUnder(path, p)) {
+                if (pathIsUnder(r.absPath, p)) {
                     gone << r;
                     break;
                 }
@@ -548,7 +655,7 @@ void LibraryManager::restoreTags(const QList<QPair<QString, QStringList>>& pathT
     for (const auto& pt : pathTags) {
         if (pt.second.isEmpty())
             continue;
-        const QString key = pt.second.join(QChar(31)).toLower();
+        const QString key = lowerCase(pt.second.join(QChar(31)));
         paths[key] << pt.first;
         tags.insert(key, pt.second);
     }
@@ -566,15 +673,15 @@ void LibraryManager::removeTagsByPath(const QList<QPair<QString, QStringList>>& 
     QHash<QString, const FileRecord*> byPath;
     for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it)
         for (const FileRecord& r : it.value())
-            byPath.insert(QDir::cleanPath(r.absPath).toLower(), &r);
+            byPath.insert(lowerCase(r.absPath), &r);
 
     QHash<QString, QList<FileRecord>> rows;  // tag list key -> records
     QHash<QString, QStringList> tags;
     for (const auto& pt : pathTags) {
-        const FileRecord* r = byPath.value(QDir::cleanPath(pt.first).toLower(), nullptr);
+        const FileRecord* r = byPath.value(lowerCase(QDir::cleanPath(pt.first)), nullptr);
         if (!r || pt.second.isEmpty())
             continue;
-        const QString key = pt.second.join(QChar(31)).toLower();
+        const QString key = lowerCase(pt.second.join(QChar(31)));
         rows[key] << *r;
         tags.insert(key, pt.second);
     }
@@ -589,10 +696,9 @@ QList<QPair<QString, QStringList>> LibraryManager::tagsUnder(const QStringList& 
         paths << QDir::cleanPath(p);
     for (auto it = m_allResults.constBegin(); it != m_allResults.constEnd(); ++it) {
         for (const FileRecord& r : it.value()) {
-            const QString path = QDir::cleanPath(r.absPath);
             for (const QString& p : std::as_const(paths)) {
-                if (pathUnder(path, p)) {
-                    out.append({path, r.tags});
+                if (pathIsUnder(r.absPath, p)) {
+                    out.append({r.absPath, r.tags});
                     break;
                 }
             }
@@ -620,6 +726,13 @@ QStringList LibraryManager::deleteTag(const QString& name) {
     for (Library* lib : std::as_const(m_libs))
         if (lib->state() == Library::State::Online)
             lib->deleteTag(name);
+    return offlineNames();
+}
+
+QStringList LibraryManager::setTagColor(const QString& name, const QString& color) {
+    for (Library* lib : std::as_const(m_libs))
+        if (lib->state() == Library::State::Online)
+            lib->setTagColor(name, color);
     return offlineNames();
 }
 
@@ -652,16 +765,26 @@ QString LibraryManager::safeFileName(const QString& s) {
     return out.isEmpty() ? QStringLiteral("library") : out;
 }
 
+QString LibraryManager::backupFileFor(const Library* lib) const {
+    return m_backupDir + QLatin1Char('/') + safeFileName(lib->name()) + QLatin1Char('-') +
+           lib->id().left(6) + QStringLiteral(".tags.json");
+}
+
 void LibraryManager::writeBackups() {
     // The per-computer (non-USB) libraries are not portable by themselves, so keep
     // an automatic JSON copy of them. USB libraries travel with the drive.
     for (Library* lib : std::as_const(m_libs)) {
-        if (lib->state() != Library::State::Online || !lib->isLocal())
+        if (!m_backupDue.contains(lib->id()) || lib->state() != Library::State::Online ||
+            !lib->isLocal())
             continue;
-        const QString file = m_backupDir + QLatin1Char('/') + safeFileName(lib->name()) +
-                             QLatin1Char('-') + lib->id().left(6) + QStringLiteral(".tags.json");
-        lib->exportJson(file, true);
+        lib->exportJson(backupFileFor(lib), true, kBackupDays);
+        m_backupDue.remove(lib->id());
     }
+}
+
+void LibraryManager::flushBackups() {
+    m_backupTimer.stop();
+    writeBackups();
 }
 
 }  // namespace tagnav

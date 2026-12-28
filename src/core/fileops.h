@@ -43,4 +43,13 @@ FileOpResult restoreFromRecycleBin(const QStringList& originalPaths, quintptr pa
 // file with the chosen app. Returns false if it could not be shown (or on other OSes).
 bool openWithDialog(const QString& path, quintptr parentWindow);
 
+// Explorer's "Send to" folder of this user ("" if there is none, e.g. not Windows).
+QString sendToFolder();
+// Creates (or replaces) a shortcut .lnk to `target`. Sets err on failure.
+bool createShortcut(const QString& lnkPath, const QString& target, const QString& description,
+                    QString* err);
+// Allows another running process to bring its window to the front (call before
+// handing work to the already running instance).
+void allowOtherToForeground();
+
 }  // namespace tagnav::platform
